@@ -4,7 +4,7 @@
 
 ## 下載與快速使用（免安裝）
 
-1. 前往 [Releases 頁面](https://github.com/samliu319/SmartHandPadCpp/releases/latest) 下載單一壓縮檔 **`SmartHandPadCpp-v1.1.0-win64.zip`**（內含 `SmartHandPadCpp.exe` 與 `phrases_zh_tw.txt`）。
+1. 前往 [Releases 頁面](https://github.com/samliu319/SmartHandPadCpp/releases/latest) 下載單一壓縮檔 **`SmartHandPadCpp-v1.3.0-win64.zip`**（內含 `SmartHandPadCpp.exe` 與 `phrases_zh_tw.txt`）。
 2. 解壓縮後雙擊 **`SmartHandPadCpp.exe`** 即常駐於右下角系統匣（完全無需 .NET 或 VC++ Runtime）。
 3. 如需設定開機自動啟動，可直接在系統匣右鍵勾選「開機自動啟動」。
 
@@ -15,6 +15,10 @@
   - 右鍵 → **輸出繁簡轉換** 提供「原樣輸出」、「**一律轉為繁體中文 (寫簡出繁)**」、「**一律轉為簡體中文 (寫繁出簡)**」即時轉換（使用 Windows 原生 `LCMapStringEx`）。
 - **高詞頻 1～3 字前綴聯想詞庫（約 3.1 萬筆）**
   - `phrases_zh_tw.txt` 基於開源台灣繁中詞頻語料 [ldkrsi/jieba-zh_TW](https://github.com/ldkrsi/jieba-zh_TW) (MIT License) 編譯整理，並結合日常常用台灣詞彙與 1／2／3 字滾動上下文比對（例如寫完「台灣」或「身體」自動提示後接詞），寫簡體字亦可雙向聯想，並自動記憶個人常用字詞至 `%LocalAppData%\SmartHandPadCpp\user_phrases.txt`。
+- **系統匣版本顯示與 GitHub 一鍵自動更新**
+  - 右鍵選單頂端與執行檔詳細資料皆顯示目前版本號，啟動後靜默檢查 GitHub 最新 Release 並於有新版時氣泡提示，點擊「發現新版本 — 點此立即更新」即可自動下載、驗證 ZIP、解壓覆寫並重新啟動。
+- **強制 1×1 單字框辨識與天然比例書寫**
+  - 使用 `InkRecognizerGuide` (`Rows=1, Columns=1`) 與 `1.15:1` 置中寫字框，避免「測」等合體字被拆成兩個字；支援右鍵調整「辨識等待時間」（`450ms`～`1200ms`）。
 - **免安裝原廠驅動直讀 USB HID**
   - 原生讀取 USB HID 手寫板，已實機驗證 `VID 08F2 / PID 6370` (`KingSon TouchPad`)，同時支援 Cypress (`04B4:FEF3`)、Elan (`1267:0701`) 及標準 Windows Digitizer (`UsagePage=0x0D`)，無手寫板時亦可用滑鼠測試書寫。
 - **游標感知自動彈出**

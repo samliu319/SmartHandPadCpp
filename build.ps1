@@ -8,7 +8,7 @@ $binDir = Split-Path -Parent $clang
 $windres = Join-Path $binDir 'llvm-windres.exe'
 $objdump = Join-Path $binDir 'llvm-objdump.exe'
 
-& $windres app.rc -O coff -o app.res
+& $windres -c 65001 app.rc -O coff -o app.res
 if ($LASTEXITCODE -ne 0) { throw "llvm-windres failed" }
 
 $srcs = @(
@@ -20,6 +20,7 @@ $srcs = @(
     'input_injector.cpp',
     'presenter.cpp',
     'ui_overlay.cpp',
+    'updater.cpp',
     'app.res'
 )
 
@@ -52,6 +53,7 @@ $flags = @(
     '-loleaut32',
     '-luuid',
     '-lshell32',
+    '-lwinhttp',
     '-luser32',
     '-lgdi32',
     '-ladvapi32',

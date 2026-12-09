@@ -5,6 +5,8 @@
 #include "phrase_engine.h"
 #include "presenter.h"
 #include "ui_overlay.h"
+#include "updater.h"
+#include "version.h"
 
 #include <windows.h>
 #include <windowsx.h>
@@ -25,6 +27,7 @@ constexpr UINT WM_SHP_TRAY = WM_APP + 1;
 
 constexpr UINT_PTR kTimerRecog = 1;
 constexpr UINT_PTR kTimerIdleHide = 2;
+constexpr UINT_PTR kTimerStartupUpdate = 3;
 
 constexpr UINT kCmdToggleShow     = 1001;
 constexpr UINT kCmdToggleCaret    = 1002;
@@ -34,6 +37,7 @@ constexpr UINT kCmdExit           = 1005;
 constexpr UINT kCmdInstallZhTw    = 1006;
 constexpr UINT kCmdReloadRec      = 1007;
 constexpr UINT kCmdInstallZhCn    = 1008;
+constexpr UINT kCmdCheckUpdate    = 1009;
 constexpr UINT kCmdIdleBase       = 1100;
 constexpr UINT kCmdRecBase        = 1200;
 constexpr UINT kCmdScaleBase      = 1300;
@@ -242,6 +246,7 @@ public:
         if (!startMinimized) {
             ShowNearBottomRight();
         }
+        SetTimer(_hwnd, kTimerStartupUpdate, 4000, nullptr);
         if (!_recognizer.HasTraditionalChinese()) {
             PostMessageW(_hwnd, WM_SHP_CHECK_LANG, 0, 0);
         }
@@ -322,7 +327,35 @@ private:
     ULONGLONG _lastHoverActivityTick = 0;
     ULONGLONG _lastOutsideHideTick = 0;
     ULONGLONG _shownTick = 0;
+    bool _updateBusy = false;
+    bool _hasUpdateAvailable = false;
+    std::wstring _latestTag;
+    std::wstring _latestDownloadUrl;
+    std::wstring _latestHtmlUrl;
     std::vector<std::wstring> _recentCaretLogs;
+
+    void ShowTrayBalloon(const std::wstring& title, const std::wstring& info) {
+        if (!_nid.hWnd) return;
+        _nid.uFlags = NIF_INFO;
+        _nid.dwInfoFlags = NIIF_INFO;
+        wcsncpy_s(_nid.szInfoTitle, title.c_str(), _TRUNCATE);
+        wcsncpy_s(_nid.szInfo, info.c_str(), _TRUNCATE);
+        Shell_NotifyIconW(NIM_MODIFY, &_nid);
+        _nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    }
+
+    void PromptAndStartUpdate() {
+        if (_updateBusy || !_hasUpdateAvailable || _latestDownloadUrl.empty()) return;
+        std::wstring msg = L"偵測到 GitHub 有新版本！\r\n\r\n"
+                           L"目前版本：" + std::wstring(SHP_VERSION_STR) + L"\r\n"
+                           L"最新版本：" + _latestTag + L"\r\n\r\n"
+                           L"是否立即下載並自動更新重新啟動？";
+        if (MessageBoxW(nullptr, msg.c_str(), L"智慧手寫板 C++ - 軟體更新",
+                        MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND) == IDYES) {
+            _updateBusy = true;
+            Updater::DownloadAndStageAsync(_hwnd, _latestDownloadUrl);
+        }
+    }
 
     std::wstring ApplyOutputScript(const std::wstring& s) const {
         if (_outputScript == 1) return PhraseEngine::ConvertChineseScript(s, true);
@@ -489,6 +522,12 @@ private:
                 }
                 KillTimer(hwnd, kTimerIdleHide);
                 HideWindow();
+            } else if (wp == kTimerStartupUpdate) {
+                KillTimer(hwnd, kTimerStartupUpdate);
+                if (!_updateBusy) {
+                    _updateBusy = true;
+                    Updater::CheckLatestAsync(_hwnd, SHP_VERSION_STR, SHP_GITHUB_REPO, false);
+                }
             }
             return 0;
 
@@ -594,6 +633,69 @@ private:
                            static_cast<unsigned long>(exitCode),
                            wantZhCn ? L"中文(簡體)" : L"中文(繁體)");
                 MessageBoxW(nullptr, buf, L"智慧手寫板 C++ - 安裝提示", MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
+            }
+            return 0;
+        }
+
+        case WM_SHP_UPDATE_CHECKED: {
+            auto* res = reinterpret_cast<UpdateCheckResult*>(lp);
+            _updateBusy = false;
+            if (res) {
+                if (res->ok && res->hasUpdate) {
+                    _hasUpdateAvailable = true;
+                    _latestTag = res->latestTag;
+                    _latestDownloadUrl = res->downloadUrl;
+                    _latestHtmlUrl = res->htmlUrl;
+                    if (res->manual) {
+                        PromptAndStartUpdate();
+                    } else {
+                        ShowTrayBalloon(
+                            L"智慧手寫板有新版本 " + _latestTag,
+                            L"目前版本 " SHP_VERSION_STR L"，請在右下角圖示按右鍵點選立即更新。");
+                    }
+                } else if (res->manual) {
+                    if (res->ok) {
+                        std::wstring upToDate = L"目前已是最新版本 (" + std::wstring(SHP_VERSION_STR) + L")！";
+                        MessageBoxW(nullptr, upToDate.c_str(), L"智慧手寫板 C++ - 檢查更新",
+                                    MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
+                    } else {
+                        std::wstring errMsg = L"檢查更新失敗：" + res->errorMsg;
+                        MessageBoxW(nullptr, errMsg.c_str(), L"智慧手寫板 C++ - 檢查更新",
+                                    MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
+                    }
+                }
+                delete res;
+            }
+            return 0;
+        }
+
+        case WM_SHP_UPDATE_DOWNLOADED: {
+            auto* res = reinterpret_cast<UpdateDownloadResult*>(lp);
+            _updateBusy = false;
+            if (res) {
+                if (res->ok) {
+                    if (Updater::LaunchApplyUpdateAndPrepareExit(res->stageDir, GetExeDir(), GetCurrentProcessId())) {
+                        delete res;
+                        PostQuitMessage(0);
+                        return 0;
+                    } else {
+                        MessageBoxW(nullptr, L"無法啟動自動更新覆寫程式（請確認權限）。",
+                                    L"智慧手寫板 C++ - 更新失敗", MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
+                    }
+                } else {
+                    std::wstring msg = L"下載或驗證更新失敗：" + res->errorMsg;
+                    if (!_latestHtmlUrl.empty()) {
+                        msg += L"\r\n\r\n是否改為開啟瀏覽器前往 GitHub Release 頁面手動下載？";
+                        if (MessageBoxW(nullptr, msg.c_str(), L"智慧手寫板 C++ - 更新失敗",
+                                        MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND) == IDYES) {
+                            ShellExecuteW(nullptr, L"open", _latestHtmlUrl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                        }
+                    } else {
+                        MessageBoxW(nullptr, msg.c_str(), L"智慧手寫板 C++ - 更新失敗",
+                                    MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
+                    }
+                }
+                delete res;
             }
             return 0;
         }
@@ -1212,14 +1314,14 @@ private:
         _nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         _nid.uCallbackMessage = WM_SHP_TRAY;
         _nid.hIcon = _trayHIcon;
-        wcscpy_s(_nid.szTip, L"智慧手寫板 C++（常駐右下角，有輸入游標時自動彈出）");
+        wcscpy_s(_nid.szTip, L"智慧手寫板 C++ " SHP_VERSION_STR L"（常駐右下角，有輸入游標時自動彈出）");
         Shell_NotifyIconW(NIM_ADD, &_nid);
     }
 
     void UpdateTrayTooltip() {
         std::wstring tip = _state.tabletConnected
-            ? (L"智慧手寫板 C++ - 已連線 " + _state.deviceInfo)
-            : L"智慧手寫板 C++（等待手寫板，左鍵開啟）";
+            ? (L"智慧手寫板 C++ " SHP_VERSION_STR L" - 已連線 " + _state.deviceInfo)
+            : L"智慧手寫板 C++ " SHP_VERSION_STR L"（等待手寫板，左鍵開啟）";
         wcsncpy_s(_nid.szTip, tip.c_str(), _TRUNCATE);
         _nid.uFlags = NIF_TIP;
         Shell_NotifyIconW(NIM_MODIFY, &_nid);
@@ -1234,6 +1336,8 @@ private:
 
     void ShowTrayContextMenu() {
         HMENU menu = CreatePopupMenu();
+        AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, L"智慧手寫板 C++  " SHP_VERSION_STR);
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, kCmdToggleShow, _visible ? L"隱藏手寫視窗" : L"顯示手寫視窗");
         AppendMenuW(menu, MF_STRING | (_caretGateEnabled ? MF_CHECKED : 0), kCmdToggleCaret, L"僅在可輸入游標時自動觸發");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -1309,6 +1413,14 @@ private:
 
         AppendMenuW(menu, MF_STRING | (IsAutoStartEnabled() ? MF_CHECKED : 0), kCmdToggleAutoRun, L"開機自動啟動");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        if (_updateBusy) {
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, kCmdCheckUpdate, L"正在檢查／下載更新...");
+        } else if (_hasUpdateAvailable) {
+            std::wstring updLabel = L"發現新版本 " + _latestTag + L" — 點此立即更新！";
+            AppendMenuW(menu, MF_STRING, kCmdCheckUpdate, updLabel.c_str());
+        } else {
+            AppendMenuW(menu, MF_STRING, kCmdCheckUpdate, L"檢查更新... (目前 " SHP_VERSION_STR L")");
+        }
         AppendMenuW(menu, MF_STRING, kCmdDiag, L"硬體與游標診斷...");
         AppendMenuW(menu, MF_STRING, kCmdExit, L"結束");
 
@@ -1348,6 +1460,14 @@ private:
             _recognizer.Reload();
             _state.recognizerShort = ShortenRecognizerName(_recognizer.ActiveRecognizerName());
             if (_visible) RenderFrame();
+        } else if (id == kCmdCheckUpdate) {
+            if (_updateBusy) return;
+            if (_hasUpdateAvailable && !_latestDownloadUrl.empty()) {
+                PromptAndStartUpdate();
+            } else {
+                _updateBusy = true;
+                Updater::CheckLatestAsync(_hwnd, SHP_VERSION_STR, SHP_GITHUB_REPO, true);
+            }
         } else if (id == kCmdDiag) {
             CaretInfo ci = _caretDetector.Detect(_hwnd);
             wchar_t hkBuf[96]{};
@@ -1356,7 +1476,8 @@ private:
             } else {
                 swprintf_s(hkBuf, L"失敗 (err=%lu)", static_cast<unsigned long>(InputInjector::LastHookError()));
             }
-            std::wstring msg = _tablet.GetDiagnostics() +
+            std::wstring msg = L"程式版本：" SHP_VERSION_STR L"\r\n" +
+                _tablet.GetDiagnostics() +
                 L"\r\n鍵盤攔截 Hook：" + hkBuf +
                 L"\r\n繁體中文手寫辨識器：" + (_recognizer.HasTraditionalChinese() ? L"已安裝" : L"未安裝") +
                 L"\r\n簡體中文手寫辨識器：" + (_recognizer.HasSimplifiedChinese() ? L"已安裝" : L"未安裝") +
@@ -1633,6 +1754,29 @@ int RunSelfTest(const std::wstring& logPath) {
     if (InputInjector::ClassifyKey('A', false, 9, idx) != KeyAction::PassAndConfirm) keyOk = false;
     append(std::string("InputInjector ClassifyKey tests: ") + (keyOk ? "OK" : "FAIL"));
     if (!keyOk) allOk = false;
+
+    // 5c. Updater version compare, JSON parsing & live public GitHub API check
+    bool updUnitOk = (Updater::CompareVersions(L"v1.2.0", L"v1.3.0") < 0) &&
+                     (Updater::CompareVersions(L"v1.9.0", L"v1.10.0") < 0) &&
+                     (Updater::CompareVersions(L"v1.3.0", L"1.3.0") == 0) &&
+                     (Updater::CompareVersions(L"v2.0.0", L"v1.9.9") > 0);
+    std::string mockJson = "{\"tag_name\":\"v9.9.9\",\"html_url\":\"https:\\/\\/github.com\\/a\\/b\\/releases\\/tag\\/v9.9.9\","
+                           "\"assets\":[{\"browser_download_url\":\"https:\\/\\/github.com\\/a\\/b\\/releases\\/download\\/v9.9.9\\/notes.txt\"},"
+                           "{\"browser_download_url\":\"https:\\/\\/github.com\\/a\\/b\\/releases\\/download\\/v9.9.9\\/app.zip\"}]}";
+    std::wstring pTag, pZip, pHtml;
+    bool parseOk = Updater::ParseReleaseJson(mockJson, pTag, pZip, pHtml) &&
+                   pTag == L"v9.9.9" &&
+                   pZip == L"https://github.com/a/b/releases/download/v9.9.9/app.zip" &&
+                   pHtml == L"https://github.com/a/b/releases/tag/v9.9.9";
+    append(std::string("Updater unit (CompareVersions+ParseReleaseJson): ") + ((updUnitOk && parseOk) ? "OK" : "FAIL"));
+    if (!updUnitOk || !parseOk) allOk = false;
+
+    UpdateCheckResult liveUpd = Updater::CheckLatestSync(L"v1.0.0", SHP_GITHUB_REPO);
+    append("Updater live GitHub check: ok=" + std::string(liveUpd.ok ? "1" : "0") +
+           " latest=" + wideToUtf8(liveUpd.latestTag) +
+           " hasUpdate=" + (liveUpd.hasUpdate ? "1" : "0") +
+           (liveUpd.ok ? "" : (" err=" + wideToUtf8(liveUpd.errorMsg))));
+    if (!liveUpd.ok || !liveUpd.hasUpdate || liveUpd.downloadUrl.empty()) allOk = false;
 
     // 6. Presenter (D3D11 + DXGI FLIP_DISCARD + DirectComposition + Direct2D + DirectWrite) smoke test
     WNDCLASSEXW wc{};

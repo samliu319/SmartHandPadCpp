@@ -1,2 +1,32 @@
+#include <winver.h>
+#include "version.h"
+
 1 ICON "app.ico"
 1 24 "app.manifest"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION SHP_VERSION_MAJOR,SHP_VERSION_MINOR,SHP_VERSION_PATCH,0
+ PRODUCTVERSION SHP_VERSION_MAJOR,SHP_VERSION_MINOR,SHP_VERSION_PATCH,0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS 0x40004L
+ FILETYPE 0x1L
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040404b0"
+        BEGIN
+            VALUE "FileDescription", "智慧手寫板 C++17 原生版\0"
+            VALUE "FileVersion", "1.3.0.0\0"
+            VALUE "InternalName", "SmartHandPadCpp\0"
+            VALUE "OriginalFilename", "SmartHandPadCpp.exe\0"
+            VALUE "ProductName", "SmartHandPadCpp\0"
+            VALUE "ProductVersion", SHP_VERSION_NUM "\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0404, 1200
+    END
+END
