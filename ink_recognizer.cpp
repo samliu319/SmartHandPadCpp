@@ -1,6 +1,7 @@
 #include "ink_recognizer.h"
 #include <oleauto.h>
 #include <algorithm>
+#include <climits>
 #include <cmath>
 
 namespace shp {
@@ -11,6 +12,8 @@ namespace {
 const CLSID kClsidInkRecognizers = {0x9FD4E808, 0xF6E6, 0x4E65, {0x98, 0xD3, 0xAA, 0x39, 0x05, 0x4C, 0x12, 0x55}};
 // CLSID_InkDisp = {937C1A34-151D-4610-9CA6-A8CC9BDB5D83}
 const CLSID kClsidInkDisp = {0x937C1A34, 0x151D, 0x4610, {0x9C, 0xA6, 0xA8, 0xCC, 0x9B, 0xDB, 0x5D, 0x83}};
+// CLSID_InkRecognizerGuide = {8770D941-A63A-4671-A375-2855A18EBA73}
+const CLSID kClsidInkRecognizerGuide = {0x8770D941, 0xA63A, 0x4671, {0xA3, 0x75, 0x28, 0x55, 0xA1, 0x8E, 0xBA, 0x73}};
 
 HRESULT DispInvokeHelper(IDispatch* disp, LPCOLESTR name, WORD flags, VARIANT* args, UINT argCount, VARIANT* result) {
     if (!disp) return E_POINTER;
@@ -37,6 +40,24 @@ HRESULT DispGetProp(IDispatch* disp, LPCOLESTR name, VARIANT* outVal) {
     return DispInvokeHelper(disp, name, DISPATCH_PROPERTYGET, nullptr, 0, outVal);
 }
 
+HRESULT DispPutLong(IDispatch* disp, LPCOLESTR name, long val) {
+    VARIANT v{};
+    v.vt = VT_I4;
+    v.lVal = val;
+    return DispInvokeHelper(disp, name, DISPATCH_PROPERTYPUT, &v, 1, nullptr);
+}
+
+HRESULT DispPutObject(IDispatch* disp, LPCOLESTR name, IDispatch* obj) {
+    VARIANT v{};
+    v.vt = VT_DISPATCH;
+    v.pdispVal = obj;
+    HRESULT hr = DispInvokeHelper(disp, name, DISPATCH_PROPERTYPUTREF, &v, 1, nullptr);
+    if (FAILED(hr)) {
+        hr = DispInvokeHelper(disp, name, DISPATCH_PROPERTYPUT, &v, 1, nullptr);
+    }
+    return hr;
+}
+
 std::wstring BstrToWide(BSTR b) {
     if (!b) return L"";
     return std::wstring(b, SysStringLen(b));
@@ -48,6 +69,160 @@ void AddUnique(std::vector<std::wstring>& dst, const std::wstring& val, int maxC
         if (item == val) return;
     }
     dst.push_back(val);
+}
+
+std::vector<std::wstring> RecognizeWithDispatch(IDispatch* rec,
+                                                const std::vector<std::vector<InkPoint>>& strokes,
+                                                int maxCandidates,
+                                                std::wstring& outError) {
+    std::vector<std::wstring> res;
+    outError.clear();
+    if (!rec) {
+        outError = L"尚未載入手寫辨識器";
+        return res;
+    }
+
+    IDispatch* inkDisp = nullptr;
+    if (FAILED(CoCreateInstance(kClsidInkDisp, nullptr, CLSCTX_INPROC_SERVER, IID_IDispatch, reinterpret_cast<void**>(&inkDisp))) || !inkDisp) {
+        outError = L"無法建立 InkDisp COM 物件";
+        return res;
+    }
+
+    LONG minX = LONG_MAX, minY = LONG_MAX;
+    LONG maxX = LONG_MIN, maxY = LONG_MIN;
+    int added = 0;
+
+    for (const auto& stroke : strokes) {
+        if (stroke.empty()) continue;
+        size_t ptCnt = stroke.size();
+        bool dup = (ptCnt == 1);
+        LONG totalInts = static_cast<LONG>((dup ? 2 : ptCnt) * 2);
+        SAFEARRAY* sa = SafeArrayCreateVector(VT_I4, 0, static_cast<ULONG>(totalInts));
+        LONG* raw = nullptr;
+        if (sa && SUCCEEDED(SafeArrayAccessData(sa, reinterpret_cast<void**>(&raw)))) {
+            for (size_t p = 0; p < ptCnt; ++p) {
+                LONG hx = static_cast<LONG>(std::lround(stroke[p].x * 26.458f));
+                LONG hy = static_cast<LONG>(std::lround(stroke[p].y * 26.458f));
+                raw[p * 2] = hx;
+                raw[p * 2 + 1] = hy;
+                if (hx < minX) minX = hx;
+                if (hx > maxX) maxX = hx;
+                if (hy < minY) minY = hy;
+                if (hy > maxY) maxY = hy;
+            }
+            if (dup) {
+                raw[2] = raw[0] + 30;
+                raw[3] = raw[1] + 30;
+                if (raw[2] > maxX) maxX = raw[2];
+                if (raw[3] > maxY) maxY = raw[3];
+            }
+            SafeArrayUnaccessData(sa);
+
+            VARIANT args[2]{};
+            args[1].vt = VT_ARRAY | VT_I4;
+            args[1].parray = sa;
+            args[0].vt = VT_NULL;
+            VARIANT stVar{};
+            if (SUCCEEDED(DispInvokeHelper(inkDisp, L"CreateStroke", DISPATCH_METHOD, args, 2, &stVar))) {
+                ++added;
+            }
+            VariantClear(&stVar);
+        }
+        if (sa) SafeArrayDestroy(sa);
+    }
+
+    if (added == 0 || minX > maxX || minY > maxY) {
+        inkDisp->Release();
+        return res;
+    }
+
+    VARIANT ctxVar{};
+    if (SUCCEEDED(DispInvokeHelper(rec, L"CreateRecognizerContext", DISPATCH_METHOD, nullptr, 0, &ctxVar)) &&
+        ctxVar.vt == VT_DISPATCH && ctxVar.pdispVal) {
+        IDispatch* ctx = ctxVar.pdispVal;
+
+        // Apply 1x1 single-character boxed Guide BEFORE setting Strokes so compound chars (e.g. 測) never split into 2 chars
+        IDispatch* guide = nullptr;
+        if (SUCCEEDED(CoCreateInstance(kClsidInkRecognizerGuide, nullptr, CLSCTX_INPROC_SERVER, IID_IDispatch, reinterpret_cast<void**>(&guide))) && guide) {
+            VARIANT boxVar{};
+            if (SUCCEEDED(DispGetProp(guide, L"WritingBox", &boxVar)) && boxVar.vt == VT_DISPATCH && boxVar.pdispVal) {
+                LONG w = std::max<LONG>(maxX - minX, 2000);
+                LONG h = std::max<LONG>(maxY - minY, 2000);
+                LONG span = std::max(w, h) + 800;
+                LONG cx = (minX + maxX) / 2;
+                LONG cy = (minY + maxY) / 2;
+                DispPutLong(boxVar.pdispVal, L"Left", cx - span / 2);
+                DispPutLong(boxVar.pdispVal, L"Top", cy - span / 2);
+                DispPutLong(boxVar.pdispVal, L"Right", cx + span / 2);
+                DispPutLong(boxVar.pdispVal, L"Bottom", cy + span / 2);
+                DispPutObject(guide, L"WritingBox", boxVar.pdispVal);
+                DispPutObject(guide, L"DrawnBox", boxVar.pdispVal);
+            }
+            VariantClear(&boxVar);
+            DispPutLong(guide, L"Rows", 1);
+            DispPutLong(guide, L"Columns", 1);
+            DispPutObject(ctx, L"Guide", guide);
+            guide->Release();
+        }
+
+        VARIANT strokesVar{};
+        if (SUCCEEDED(DispGetProp(inkDisp, L"Strokes", &strokesVar)) && strokesVar.vt == VT_DISPATCH) {
+            DispPutObject(ctx, L"Strokes", strokesVar.pdispVal);
+        }
+        VariantClear(&strokesVar);
+        DispInvokeHelper(ctx, L"EndInkInput", DISPATCH_METHOD, nullptr, 0, nullptr);
+
+        long statusVal = 0;
+        VARIANT statusArg{};
+        statusArg.vt = VT_BYREF | VT_I4;
+        statusArg.plVal = &statusVal;
+        VARIANT resVar{};
+        if (SUCCEEDED(DispInvokeHelper(ctx, L"Recognize", DISPATCH_METHOD, &statusArg, 1, &resVar)) &&
+            resVar.vt == VT_DISPATCH && resVar.pdispVal) {
+            IDispatch* recRes = resVar.pdispVal;
+
+            VARIANT topVar{};
+            if (SUCCEEDED(DispGetProp(recRes, L"TopString", &topVar)) && topVar.vt == VT_BSTR) {
+                AddUnique(res, BstrToWide(topVar.bstrVal), maxCandidates);
+            }
+            VariantClear(&topVar);
+
+            VARIANT altArgs[3]{};
+            altArgs[2].vt = VT_I4; altArgs[2].lVal = 0;
+            altArgs[1].vt = VT_I4; altArgs[1].lVal = -1;
+            altArgs[0].vt = VT_I4; altArgs[0].lVal = maxCandidates;
+            VARIANT altsVar{};
+            if (SUCCEEDED(DispInvokeHelper(recRes, L"AlternatesFromSelection", DISPATCH_METHOD, altArgs, 3, &altsVar)) &&
+                altsVar.vt == VT_DISPATCH && altsVar.pdispVal) {
+                IDispatch* alts = altsVar.pdispVal;
+                VARIANT acVar{};
+                if (SUCCEEDED(DispGetProp(alts, L"Count", &acVar)) && acVar.vt == VT_I4) {
+                    for (long a = 0; a < acVar.lVal && static_cast<int>(res.size()) < maxCandidates; ++a) {
+                        VARIANT idx{};
+                        idx.vt = VT_I4; idx.lVal = a;
+                        VARIANT altItem{};
+                        if (SUCCEEDED(DispInvokeHelper(alts, L"Item", DISPATCH_METHOD, &idx, 1, &altItem)) &&
+                            altItem.vt == VT_DISPATCH && altItem.pdispVal) {
+                            VARIANT strVar{};
+                            if (SUCCEEDED(DispGetProp(altItem.pdispVal, L"String", &strVar)) && strVar.vt == VT_BSTR) {
+                                AddUnique(res, BstrToWide(strVar.bstrVal), maxCandidates);
+                            }
+                            VariantClear(&strVar);
+                        }
+                        VariantClear(&altItem);
+                    }
+                }
+                VariantClear(&acVar);
+            }
+            VariantClear(&altsVar);
+        } else {
+            outError = L"辨識引擎呼叫失敗";
+        }
+        VariantClear(&resVar);
+    }
+    VariantClear(&ctxVar);
+    inkDisp->Release();
+    return res;
 }
 
 } // namespace
@@ -194,107 +369,7 @@ std::vector<std::wstring> InkRecognizer::RecognizeSync(const std::vector<std::ve
             VariantClear(&cntVar);
 
             if (chosen) {
-                void* savedRec = _activeRecDisp;
-                // Use local helper with chosen
-                IDispatch* inkDisp = nullptr;
-                if (SUCCEEDED(CoCreateInstance(kClsidInkDisp, nullptr, CLSCTX_INPROC_SERVER, IID_IDispatch, reinterpret_cast<void**>(&inkDisp))) && inkDisp) {
-                    int added = 0;
-                    for (const auto& stroke : strokes) {
-                        if (stroke.empty()) continue;
-                        size_t ptCnt = stroke.size();
-                        bool dup = (ptCnt == 1);
-                        LONG totalInts = static_cast<LONG>((dup ? 2 : ptCnt) * 2);
-                        SAFEARRAY* sa = SafeArrayCreateVector(VT_I4, 0, static_cast<ULONG>(totalInts));
-                        LONG* raw = nullptr;
-                        if (sa && SUCCEEDED(SafeArrayAccessData(sa, reinterpret_cast<void**>(&raw)))) {
-                            for (size_t p = 0; p < ptCnt; ++p) {
-                                raw[p * 2] = static_cast<LONG>(std::lround(stroke[p].x * 26.458f));
-                                raw[p * 2 + 1] = static_cast<LONG>(std::lround(stroke[p].y * 26.458f));
-                            }
-                            if (dup) {
-                                raw[2] = raw[0] + 30;
-                                raw[3] = raw[1] + 30;
-                            }
-                            SafeArrayUnaccessData(sa);
-                            // CreateStroke(PacketData, PacketDescription) — IDispatch args in reverse order!
-                            VARIANT args[2]{};
-                            args[1].vt = VT_ARRAY | VT_I4;
-                            args[1].parray = sa;
-                            args[0].vt = VT_NULL;
-                            VARIANT stVar{};
-                            if (SUCCEEDED(DispInvokeHelper(inkDisp, L"CreateStroke", DISPATCH_METHOD, args, 2, &stVar))) {
-                                ++added;
-                            }
-                            VariantClear(&stVar);
-                        }
-                        if (sa) SafeArrayDestroy(sa);
-                    }
-
-                    if (added > 0) {
-                        VARIANT ctxVar{};
-                        if (SUCCEEDED(DispInvokeHelper(chosen, L"CreateRecognizerContext", DISPATCH_METHOD, nullptr, 0, &ctxVar)) &&
-                            ctxVar.vt == VT_DISPATCH && ctxVar.pdispVal) {
-                            IDispatch* ctx = ctxVar.pdispVal;
-                            VARIANT strokesVar{};
-                            if (SUCCEEDED(DispGetProp(inkDisp, L"Strokes", &strokesVar)) && strokesVar.vt == VT_DISPATCH) {
-                                DispInvokeHelper(ctx, L"Strokes", DISPATCH_PROPERTYPUTREF, &strokesVar, 1, nullptr);
-                            }
-                            VariantClear(&strokesVar);
-                            DispInvokeHelper(ctx, L"EndInkInput", DISPATCH_METHOD, nullptr, 0, nullptr);
-
-                            long statusVal = 0;
-                            VARIANT statusArg{};
-                            statusArg.vt = VT_BYREF | VT_I4;
-                            statusArg.plVal = &statusVal;
-                            VARIANT resVar{};
-                            if (SUCCEEDED(DispInvokeHelper(ctx, L"Recognize", DISPATCH_METHOD, &statusArg, 1, &resVar)) &&
-                                resVar.vt == VT_DISPATCH && resVar.pdispVal) {
-                                IDispatch* recRes = resVar.pdispVal;
-                                VARIANT topVar{};
-                                if (SUCCEEDED(DispGetProp(recRes, L"TopString", &topVar)) && topVar.vt == VT_BSTR) {
-                                    AddUnique(res, BstrToWide(topVar.bstrVal), maxCandidates);
-                                }
-                                VariantClear(&topVar);
-
-                                // AlternatesFromSelection(selectionStart=0, selectionLength=-1, maximumAlternates=maxCandidates) in reverse order
-                                VARIANT altArgs[3]{};
-                                altArgs[2].vt = VT_I4; altArgs[2].lVal = 0;
-                                altArgs[1].vt = VT_I4; altArgs[1].lVal = -1;
-                                altArgs[0].vt = VT_I4; altArgs[0].lVal = maxCandidates;
-                                VARIANT altsVar{};
-                                if (SUCCEEDED(DispInvokeHelper(recRes, L"AlternatesFromSelection", DISPATCH_METHOD, altArgs, 3, &altsVar)) &&
-                                    altsVar.vt == VT_DISPATCH && altsVar.pdispVal) {
-                                    IDispatch* alts = altsVar.pdispVal;
-                                    VARIANT acVar{};
-                                    if (SUCCEEDED(DispGetProp(alts, L"Count", &acVar)) && acVar.vt == VT_I4) {
-                                        for (long a = 0; a < acVar.lVal && static_cast<int>(res.size()) < maxCandidates; ++a) {
-                                            VARIANT idx{};
-                                            idx.vt = VT_I4; idx.lVal = a;
-                                            VARIANT altItem{};
-                                            if (SUCCEEDED(DispInvokeHelper(alts, L"Item", DISPATCH_METHOD, &idx, 1, &altItem)) &&
-                                                altItem.vt == VT_DISPATCH && altItem.pdispVal) {
-                                                VARIANT strVar{};
-                                                if (SUCCEEDED(DispGetProp(altItem.pdispVal, L"String", &strVar)) && strVar.vt == VT_BSTR) {
-                                                    AddUnique(res, BstrToWide(strVar.bstrVal), maxCandidates);
-                                                }
-                                                VariantClear(&strVar);
-                                            }
-                                            VariantClear(&altItem);
-                                        }
-                                    }
-                                    VariantClear(&acVar);
-                                }
-                                VariantClear(&altsVar);
-                            } else {
-                                outError = L"Recognize 失敗";
-                            }
-                            VariantClear(&resVar);
-                        }
-                        VariantClear(&ctxVar);
-                    }
-                    inkDisp->Release();
-                }
-                (void)savedRec;
+                res = RecognizeWithDispatch(chosen, strokes, maxCandidates, outError);
                 chosen->Release();
             }
             recs->Release();
@@ -413,119 +488,7 @@ bool InkRecognizer::SelectRecognizerByNameOnWorker(const std::wstring& targetNam
 }
 
 std::vector<std::wstring> InkRecognizer::DoRecognizeOnWorker(const std::vector<std::vector<InkPoint>>& strokes, int maxCandidates, std::wstring& outError) {
-    std::vector<std::wstring> res;
-    outError.clear();
-    auto* rec = static_cast<IDispatch*>(_activeRecDisp);
-    if (!rec) {
-        outError = L"尚未載入手寫辨識器";
-        return res;
-    }
-
-    IDispatch* inkDisp = nullptr;
-    if (FAILED(CoCreateInstance(kClsidInkDisp, nullptr, CLSCTX_INPROC_SERVER, IID_IDispatch, reinterpret_cast<void**>(&inkDisp))) || !inkDisp) {
-        outError = L"無法建立 InkDisp COM 物件";
-        return res;
-    }
-
-    int added = 0;
-    for (const auto& stroke : strokes) {
-        if (stroke.empty()) continue;
-        size_t ptCnt = stroke.size();
-        bool dup = (ptCnt == 1);
-        LONG totalInts = static_cast<LONG>((dup ? 2 : ptCnt) * 2);
-        SAFEARRAY* sa = SafeArrayCreateVector(VT_I4, 0, static_cast<ULONG>(totalInts));
-        LONG* raw = nullptr;
-        if (sa && SUCCEEDED(SafeArrayAccessData(sa, reinterpret_cast<void**>(&raw)))) {
-            for (size_t p = 0; p < ptCnt; ++p) {
-                raw[p * 2] = static_cast<LONG>(std::lround(stroke[p].x * 26.458f));
-                raw[p * 2 + 1] = static_cast<LONG>(std::lround(stroke[p].y * 26.458f));
-            }
-            if (dup) {
-                raw[2] = raw[0] + 30;
-                raw[3] = raw[1] + 30;
-            }
-            SafeArrayUnaccessData(sa);
-
-            VARIANT args[2]{};
-            args[1].vt = VT_ARRAY | VT_I4;
-            args[1].parray = sa;
-            args[0].vt = VT_NULL;
-            VARIANT stVar{};
-            if (SUCCEEDED(DispInvokeHelper(inkDisp, L"CreateStroke", DISPATCH_METHOD, args, 2, &stVar))) {
-                ++added;
-            }
-            VariantClear(&stVar);
-        }
-        if (sa) SafeArrayDestroy(sa);
-    }
-
-    if (added == 0) {
-        inkDisp->Release();
-        return res;
-    }
-
-    VARIANT ctxVar{};
-    if (SUCCEEDED(DispInvokeHelper(rec, L"CreateRecognizerContext", DISPATCH_METHOD, nullptr, 0, &ctxVar)) &&
-        ctxVar.vt == VT_DISPATCH && ctxVar.pdispVal) {
-        IDispatch* ctx = ctxVar.pdispVal;
-        VARIANT strokesVar{};
-        if (SUCCEEDED(DispGetProp(inkDisp, L"Strokes", &strokesVar)) && strokesVar.vt == VT_DISPATCH) {
-            DispInvokeHelper(ctx, L"Strokes", DISPATCH_PROPERTYPUTREF, &strokesVar, 1, nullptr);
-        }
-        VariantClear(&strokesVar);
-        DispInvokeHelper(ctx, L"EndInkInput", DISPATCH_METHOD, nullptr, 0, nullptr);
-
-        long statusVal = 0;
-        VARIANT statusArg{};
-        statusArg.vt = VT_BYREF | VT_I4;
-        statusArg.plVal = &statusVal;
-        VARIANT resVar{};
-        if (SUCCEEDED(DispInvokeHelper(ctx, L"Recognize", DISPATCH_METHOD, &statusArg, 1, &resVar)) &&
-            resVar.vt == VT_DISPATCH && resVar.pdispVal) {
-            IDispatch* recRes = resVar.pdispVal;
-
-            VARIANT topVar{};
-            if (SUCCEEDED(DispGetProp(recRes, L"TopString", &topVar)) && topVar.vt == VT_BSTR) {
-                AddUnique(res, BstrToWide(topVar.bstrVal), maxCandidates);
-            }
-            VariantClear(&topVar);
-
-            VARIANT altArgs[3]{};
-            altArgs[2].vt = VT_I4; altArgs[2].lVal = 0;
-            altArgs[1].vt = VT_I4; altArgs[1].lVal = -1;
-            altArgs[0].vt = VT_I4; altArgs[0].lVal = maxCandidates;
-            VARIANT altsVar{};
-            if (SUCCEEDED(DispInvokeHelper(recRes, L"AlternatesFromSelection", DISPATCH_METHOD, altArgs, 3, &altsVar)) &&
-                altsVar.vt == VT_DISPATCH && altsVar.pdispVal) {
-                IDispatch* alts = altsVar.pdispVal;
-                VARIANT acVar{};
-                if (SUCCEEDED(DispGetProp(alts, L"Count", &acVar)) && acVar.vt == VT_I4) {
-                    for (long a = 0; a < acVar.lVal && static_cast<int>(res.size()) < maxCandidates; ++a) {
-                        VARIANT idx{};
-                        idx.vt = VT_I4; idx.lVal = a;
-                        VARIANT altItem{};
-                        if (SUCCEEDED(DispInvokeHelper(alts, L"Item", DISPATCH_METHOD, &idx, 1, &altItem)) &&
-                            altItem.vt == VT_DISPATCH && altItem.pdispVal) {
-                            VARIANT strVar{};
-                            if (SUCCEEDED(DispGetProp(altItem.pdispVal, L"String", &strVar)) && strVar.vt == VT_BSTR) {
-                                AddUnique(res, BstrToWide(strVar.bstrVal), maxCandidates);
-                            }
-                            VariantClear(&strVar);
-                        }
-                        VariantClear(&altItem);
-                    }
-                }
-                VariantClear(&acVar);
-            }
-            VariantClear(&altsVar);
-        } else {
-            outError = L"辨識引擎呼叫失敗";
-        }
-        VariantClear(&resVar);
-    }
-    VariantClear(&ctxVar);
-    inkDisp->Release();
-    return res;
+    return RecognizeWithDispatch(static_cast<IDispatch*>(_activeRecDisp), strokes, maxCandidates, outError);
 }
 
 void InkRecognizer::WorkerLoop() {

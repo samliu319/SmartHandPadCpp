@@ -333,9 +333,13 @@ void UiOverlay::Render(Presenter& presenter, const OverlayViewState& state) {
 
     float cx = (kCanvasLeft + kCanvasRight) * 0.5f;
     float cy = (kCanvasTop + kCanvasBottom) * 0.5f;
-    _brush->SetColor(D2D1::ColorF(0.18f, 0.22f, 0.28f, 0.85f));
-    ctx->DrawLine(D2D1::Point2F(cx, kCanvasTop + 8.0f), D2D1::Point2F(cx, kCanvasBottom - 8.0f), _brush, 1.0f, _dashedStroke);
-    ctx->DrawLine(D2D1::Point2F(kCanvasLeft + 8.0f, cy), D2D1::Point2F(kCanvasRight - 8.0f, cy), _brush, 1.0f, _dashedStroke);
+    D2D1_RECT_F boxRect = D2D1::RectF(cx - 112.0f, kCanvasTop + 4.0f, cx + 112.0f, kCanvasBottom - 4.0f);
+    DrawRoundedRect(ctx, _brush, boxRect, 6.0f,
+                    D2D1::ColorF(0.063f, 0.082f, 0.114f, 0.85f),
+                    D2D1::ColorF(0.18f, 0.25f, 0.35f, 0.85f), 1.0f);
+    _brush->SetColor(D2D1::ColorF(0.18f, 0.23f, 0.30f, 0.85f));
+    ctx->DrawLine(D2D1::Point2F(cx, boxRect.top + 4.0f), D2D1::Point2F(cx, boxRect.bottom - 4.0f), _brush, 1.0f, _dashedStroke);
+    ctx->DrawLine(D2D1::Point2F(boxRect.left + 4.0f, cy), D2D1::Point2F(boxRect.right - 4.0f, cy), _brush, 1.0f, _dashedStroke);
 
     if (state.strokes.empty()) {
         DrawTextCenter(ctx, L"請直接在此書寫文字", _fmtWatermark, canvasRect,

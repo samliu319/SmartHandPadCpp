@@ -38,6 +38,7 @@ constexpr UINT kCmdIdleBase       = 1100;
 constexpr UINT kCmdRecBase        = 1200;
 constexpr UINT kCmdScaleBase      = 1300;
 constexpr UINT kCmdScriptBase     = 1400;
+constexpr UINT kCmdDelayBase      = 1500;
 
 constexpr UINT WM_SHP_CHECK_LANG     = WM_APP + 30;
 constexpr UINT WM_SHP_LANG_INSTALLED = WM_APP + 31;
@@ -284,6 +285,7 @@ private:
     bool _visible = false;
     bool _caretGateEnabled = true;
     int _idleHideMs = 8000;
+    int _recogDelayMs = 650;
     std::wstring _preferredRecognizer;
 
     Presenter _presenter;
@@ -783,6 +785,10 @@ private:
         bool wasPenDown = _isPenDown;
         float cw = UiOverlay::kCanvasRight - UiOverlay::kCanvasLeft;
         float ch = UiOverlay::kCanvasBottom - UiOverlay::kCanvasTop;
+        float boxH = ch - 8.0f;
+        float boxW = std::min(cw - 8.0f, boxH * 1.15f);
+        float boxLeft = UiOverlay::kCanvasLeft + (cw - boxW) * 0.5f;
+        float boxTop = UiOverlay::kCanvasTop + (ch - boxH) * 0.5f;
 
         for (const auto& pkt : batch) {
             if (pkt.penDown) {
@@ -803,8 +809,8 @@ private:
                     }
                 }
 
-                float fx = UiOverlay::kCanvasLeft + (static_cast<float>(pkt.rawX) / std::max(pkt.maxX, 1)) * (cw - 8.0f) + 4.0f;
-                float fy = UiOverlay::kCanvasTop + (static_cast<float>(pkt.rawY) / std::max(pkt.maxY, 1)) * (ch - 8.0f) + 4.0f;
+                float fx = boxLeft + (static_cast<float>(pkt.rawX) / std::max(pkt.maxX, 1)) * boxW;
+                float fy = boxTop + (static_cast<float>(pkt.rawY) / std::max(pkt.maxY, 1)) * boxH;
                 fx = std::max(UiOverlay::kCanvasLeft + 2.0f, std::min(UiOverlay::kCanvasRight - 2.0f, fx));
                 fy = std::max(UiOverlay::kCanvasTop + 2.0f, std::min(UiOverlay::kCanvasBottom - 2.0f, fy));
                 if (AddStrokePoint(fx, fy, true, true)) {
@@ -863,7 +869,7 @@ private:
         if (!_isPenDown) return;
         _isPenDown = false;
         KillTimer(_hwnd, kTimerRecog);
-        SetTimer(_hwnd, kTimerRecog, 420, nullptr);
+        SetTimer(_hwnd, kTimerRecog, static_cast<UINT>(_recogDelayMs), nullptr);
         RestartIdleTimer();
     }
 
@@ -1278,6 +1284,19 @@ private:
         }
         AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(scaleMenu), L"視窗大小 (字體縮放)");
 
+        HMENU delayMenu = CreatePopupMenu();
+        struct DelayOpt { const wchar_t* label; int ms; } delayOpts[] = {
+            {L"快 (450 毫秒)", 450},
+            {L"標準 (650 毫秒 預設)", 650},
+            {L"慢 (900 毫秒 長輩推薦)", 900},
+            {L"極慢 (1200 毫秒)", 1200}
+        };
+        for (int i = 0; i < 4; ++i) {
+            UINT flags = MF_STRING | (_recogDelayMs == delayOpts[i].ms ? MF_CHECKED : 0);
+            AppendMenuW(delayMenu, flags, kCmdDelayBase + static_cast<UINT>(i), delayOpts[i].label);
+        }
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(delayMenu), L"辨識等待時間");
+
         HMENU idleMenu = CreatePopupMenu();
         struct IdleOpt { const wchar_t* label; int ms; } opts[] = {
             {L"5 秒", 5000}, {L"8 秒 (預設)", 8000}, {L"15 秒", 15000}, {L"不自動隱藏", 0}
@@ -1360,6 +1379,10 @@ private:
         } else if (id >= kCmdScriptBase && id < kCmdScriptBase + 3) {
             _outputScript = static_cast<int>(id - kCmdScriptBase);
             SaveSettings();
+        } else if (id >= kCmdDelayBase && id < kCmdDelayBase + 4) {
+            const int delays[] = {450, 650, 900, 1200};
+            _recogDelayMs = delays[id - kCmdDelayBase];
+            SaveSettings();
         } else if (id >= kCmdIdleBase && id < kCmdIdleBase + 4) {
             const int vals[] = {5000, 8000, 15000, 0};
             _idleHideMs = vals[id - kCmdIdleBase];
@@ -1410,6 +1433,10 @@ private:
             std::wstring v = line.substr(eq + 1);
             if (k == L"CaretGate") _caretGateEnabled = (v != L"0");
             else if (k == L"IdleHideMs") _idleHideMs = _wtoi(v.c_str());
+            else if (k == L"RecogDelayMs") {
+                int ms = _wtoi(v.c_str());
+                if (ms >= 250 && ms <= 2500) _recogDelayMs = ms;
+            }
             else if (k == L"Recognizer") _preferredRecognizer = v;
             else if (k == L"OutputScript") {
                 int sc = _wtoi(v.c_str());
@@ -1426,6 +1453,7 @@ private:
         int scalePct = static_cast<int>(std::lround(_uiScale * 100.0f));
         std::wstring content = L"CaretGate=" + std::wstring(_caretGateEnabled ? L"1" : L"0") + L"\r\n" +
                                L"IdleHideMs=" + std::to_wstring(_idleHideMs) + L"\r\n" +
+                               L"RecogDelayMs=" + std::to_wstring(_recogDelayMs) + L"\r\n" +
                                L"UiScale=" + std::to_wstring(scalePct) + L"\r\n" +
                                L"OutputScript=" + std::to_wstring(_outputScript) + L"\r\n" +
                                L"Recognizer=" + _recognizer.ActiveRecognizerName() + L"\r\n";
@@ -1519,6 +1547,35 @@ int RunSelfTest(const std::wstring& logPath) {
     }
     append("Recognize '大' (" + std::to_string(cBig.size()) + " cands): " + joined);
     if (std::find(cBig.begin(), cBig.end(), std::wstring(L"大")) == cBig.end() || cBig.size() < 2) {
+        allOk = false;
+    }
+
+    // Regression test: 12-stroke '測' (even with wide radical gaps, 1:1 ratio + 1x1 Guide keeps it as #1 single char)
+    std::vector<std::vector<InkPoint>> sCe = {
+        {{15.0f, 55.0f}, {75.0f, 55.0f}},
+        {{15.0f, 98.0f}, {75.0f, 98.0f}},
+        {{10.0f, 145.0f}, {80.0f, 140.0f}},
+        {{285.0f, 40.0f}, {285.0f, 120.0f}},
+        {{285.0f, 40.0f}, {370.0f, 40.0f}, {370.0f, 120.0f}},
+        {{285.0f, 68.0f}, {370.0f, 68.0f}},
+        {{285.0f, 94.0f}, {370.0f, 94.0f}},
+        {{285.0f, 120.0f}, {370.0f, 120.0f}},
+        {{315.0f, 128.0f}, {285.0f, 160.0f}},
+        {{345.0f, 128.0f}, {375.0f, 160.0f}},
+        {{420.0f, 55.0f}, {420.0f, 125.0f}},
+        {{468.0f, 35.0f}, {468.0f, 165.0f}, {448.0f, 150.0f}}
+    };
+    for (auto& st : sCe) {
+        for (auto& pt : st) pt.x *= 0.377f;
+    }
+    std::vector<std::wstring> cCe = rec.RecognizeSync(sCe, 9, err);
+    std::string ceJoined;
+    for (size_t i = 0; i < cCe.size(); ++i) {
+        if (i > 0) ceJoined += " | ";
+        ceJoined += wideToUtf8(cCe[i]);
+    }
+    append("Recognize '測' (1x1 boxed): " + ceJoined);
+    if (cCe.empty() || cCe[0] != std::wstring(L"測")) {
         allOk = false;
     }
     rec.Stop();
