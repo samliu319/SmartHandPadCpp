@@ -4,7 +4,7 @@
 
 ## 下載與快速使用（免安裝）
 
-1. 前往 [Releases 頁面](https://github.com/samliu319/SmartHandPadCpp/releases/latest) 下載單一壓縮檔 **`SmartHandPadCpp-v1.3.0-win64.zip`**（內含 `SmartHandPadCpp.exe` 與 `phrases_zh_tw.txt`）。
+1. 前往 [Releases 頁面](https://github.com/samliu319/SmartHandPadCpp/releases/latest) 下載單一壓縮檔 **`SmartHandPadCpp-v1.3.1-win64.zip`**（內含 `SmartHandPadCpp.exe` 與 `phrases_zh_tw.txt`）。
 2. 解壓縮後雙擊 **`SmartHandPadCpp.exe`** 即常駐於右下角系統匣（完全無需 .NET 或 VC++ Runtime）。
 3. 如需設定開機自動啟動，可直接在系統匣右鍵勾選「開機自動啟動」。
 

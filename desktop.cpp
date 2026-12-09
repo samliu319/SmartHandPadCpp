@@ -328,6 +328,7 @@ private:
     ULONGLONG _lastOutsideHideTick = 0;
     ULONGLONG _shownTick = 0;
     bool _updateBusy = false;
+    bool _updatePromptOpen = false;
     bool _hasUpdateAvailable = false;
     std::wstring _latestTag;
     std::wstring _latestDownloadUrl;
@@ -345,15 +346,20 @@ private:
     }
 
     void PromptAndStartUpdate() {
-        if (_updateBusy || !_hasUpdateAvailable || _latestDownloadUrl.empty()) return;
+        if (_updateBusy || _updatePromptOpen || !_hasUpdateAvailable || _latestDownloadUrl.empty()) return;
+        _updatePromptOpen = true;
         std::wstring msg = L"偵測到 GitHub 有新版本！\r\n\r\n"
                            L"目前版本：" + std::wstring(SHP_VERSION_STR) + L"\r\n"
                            L"最新版本：" + _latestTag + L"\r\n\r\n"
                            L"是否立即下載並自動更新重新啟動？";
-        if (MessageBoxW(nullptr, msg.c_str(), L"智慧手寫板 C++ - 軟體更新",
-                        MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND) == IDYES) {
-            _updateBusy = true;
-            Updater::DownloadAndStageAsync(_hwnd, _latestDownloadUrl);
+        int ans = MessageBoxW(nullptr, msg.c_str(), L"智慧手寫板 C++ - 軟體更新",
+                              MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND);
+        _updatePromptOpen = false;
+        if (ans == IDYES) {
+            if (Updater::DownloadAndStageAsync(_hwnd, _latestDownloadUrl)) {
+                _updateBusy = true;
+                ShowTrayBalloon(L"正在下載更新 " + _latestTag, L"下載完成後將自動覆寫並重新啟動，請稍候...");
+            }
         }
     }
 
@@ -524,9 +530,8 @@ private:
                 HideWindow();
             } else if (wp == kTimerStartupUpdate) {
                 KillTimer(hwnd, kTimerStartupUpdate);
-                if (!_updateBusy) {
-                    _updateBusy = true;
-                    Updater::CheckLatestAsync(_hwnd, SHP_VERSION_STR, SHP_GITHUB_REPO, false);
+                if (!_updateBusy && !_updatePromptOpen) {
+                    _updateBusy = Updater::CheckLatestAsync(_hwnd, SHP_VERSION_STR, SHP_GITHUB_REPO, false);
                 }
             }
             return 0;
@@ -654,6 +659,7 @@ private:
                             L"目前版本 " SHP_VERSION_STR L"，請在右下角圖示按右鍵點選立即更新。");
                     }
                 } else if (res->manual) {
+                    _updatePromptOpen = true;
                     if (res->ok) {
                         std::wstring upToDate = L"目前已是最新版本 (" + std::wstring(SHP_VERSION_STR) + L")！";
                         MessageBoxW(nullptr, upToDate.c_str(), L"智慧手寫板 C++ - 檢查更新",
@@ -663,6 +669,7 @@ private:
                         MessageBoxW(nullptr, errMsg.c_str(), L"智慧手寫板 C++ - 檢查更新",
                                     MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
                     }
+                    _updatePromptOpen = false;
                 }
                 delete res;
             }
@@ -674,7 +681,7 @@ private:
             _updateBusy = false;
             if (res) {
                 if (res->ok) {
-                    if (Updater::LaunchApplyUpdateAndPrepareExit(res->stageDir, GetExeDir(), GetCurrentProcessId())) {
+                    if (Updater::LaunchApplyUpdateAndPrepareExit(res->stageDir, GetExePath(), GetCurrentProcessId())) {
                         delete res;
                         PostQuitMessage(0);
                         return 0;
@@ -1413,7 +1420,7 @@ private:
 
         AppendMenuW(menu, MF_STRING | (IsAutoStartEnabled() ? MF_CHECKED : 0), kCmdToggleAutoRun, L"開機自動啟動");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        if (_updateBusy) {
+        if (_updateBusy || _updatePromptOpen) {
             AppendMenuW(menu, MF_STRING | MF_GRAYED, kCmdCheckUpdate, L"正在檢查／下載更新...");
         } else if (_hasUpdateAvailable) {
             std::wstring updLabel = L"發現新版本 " + _latestTag + L" — 點此立即更新！";
@@ -1461,12 +1468,11 @@ private:
             _state.recognizerShort = ShortenRecognizerName(_recognizer.ActiveRecognizerName());
             if (_visible) RenderFrame();
         } else if (id == kCmdCheckUpdate) {
-            if (_updateBusy) return;
+            if (_updateBusy || _updatePromptOpen) return;
             if (_hasUpdateAvailable && !_latestDownloadUrl.empty()) {
                 PromptAndStartUpdate();
             } else {
-                _updateBusy = true;
-                Updater::CheckLatestAsync(_hwnd, SHP_VERSION_STR, SHP_GITHUB_REPO, true);
+                _updateBusy = Updater::CheckLatestAsync(_hwnd, SHP_VERSION_STR, SHP_GITHUB_REPO, true);
             }
         } else if (id == kCmdDiag) {
             CaretInfo ci = _caretDetector.Detect(_hwnd);
@@ -1856,7 +1862,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     bool startMinimized = false;
     bool selfTest = false;
     bool checkZhTw = false;
+    bool testUpdate = false;
     std::wstring selfTestLog;
+    std::wstring testUpdateDir;
 
     for (int i = 1; i < argc; ++i) {
         if (_wcsicmp(argv[i], L"--minimized") == 0) {
@@ -1866,11 +1874,30 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
             if (i + 1 < argc) selfTestLog = argv[++i];
         } else if (_wcsicmp(argv[i], L"--check-zhtw") == 0) {
             checkZhTw = true;
+        } else if (_wcsicmp(argv[i], L"--test-update") == 0) {
+            testUpdate = true;
+            if (i + 1 < argc) testUpdateDir = argv[++i];
         }
     }
     if (argv) LocalFree(argv);
 
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+
+    if (testUpdate) {
+        int rc = 1;
+        shp::UpdateCheckResult chk = shp::Updater::CheckLatestSync(L"v1.0.0", SHP_GITHUB_REPO);
+        if (chk.ok && chk.hasUpdate && !chk.downloadUrl.empty()) {
+            shp::UpdateDownloadResult dl = shp::Updater::DownloadAndStageSync(chk.downloadUrl);
+            if (dl.ok) {
+                std::wstring targetExe = testUpdateDir + L"\\SmartHandPadCpp.exe";
+                if (shp::Updater::LaunchApplyUpdateAndPrepareExit(dl.stageDir, targetExe, GetCurrentProcessId(), L"--check-zhtw")) {
+                    rc = 0;
+                }
+            }
+        }
+        CoUninitialize();
+        return rc;
+    }
 
     if (checkZhTw) {
         shp::InkRecognizer rec;

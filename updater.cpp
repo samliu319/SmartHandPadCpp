@@ -4,12 +4,15 @@
 #include <winhttp.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <thread>
 
 namespace shp {
 
 namespace {
+
+std::atomic<bool> g_updateInFlight{false};
 
 std::wstring Utf8ToWide(const std::string& utf8) {
     if (utf8.empty()) return L"";
@@ -355,123 +358,127 @@ UpdateCheckResult Updater::CheckLatestSync(const std::wstring& currentVersion, c
     return res;
 }
 
-void Updater::CheckLatestAsync(HWND notifyHwnd,
+bool Updater::CheckLatestAsync(HWND notifyHwnd,
                                const std::wstring& currentVersion,
                                const std::wstring& repo,
                                bool manual) {
+    if (g_updateInFlight.exchange(true, std::memory_order_acq_rel)) {
+        return false;
+    }
     std::thread([notifyHwnd, currentVersion, repo, manual]() {
         auto* res = new UpdateCheckResult(CheckLatestSync(currentVersion, repo));
         res->manual = manual;
+        g_updateInFlight.store(false, std::memory_order_release);
         if (!notifyHwnd || !IsWindow(notifyHwnd) ||
             !PostMessageW(notifyHwnd, WM_SHP_UPDATE_CHECKED, 0, reinterpret_cast<LPARAM>(res))) {
             delete res;
         }
     }).detach();
+    return true;
 }
 
-void Updater::DownloadAndStageAsync(HWND notifyHwnd, const std::wstring& zipUrl) {
+UpdateDownloadResult Updater::DownloadAndStageSync(const std::wstring& zipUrl) {
+    UpdateDownloadResult res{};
+    std::wstring root = GetTempUpdateRoot();
+    DeleteDirectoryTree(root);
+    CreateDirectoryW(root.c_str(), nullptr);
+
+    std::wstring zipPath = root + L"\\update.zip";
+    std::wstring stageDir = root + L"\\stage";
+    CreateDirectoryW(stageDir.c_str(), nullptr);
+
+    HANDLE hFile = CreateFileW(zipPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        res.errorMsg = L"無法建立更新暫存壓縮檔";
+        return res;
+    }
+
+    uint64_t dlBytes = 0;
+    std::wstring err;
+    bool dlOk = WinHttpGet(zipUrl, nullptr, nullptr, hFile, 64ULL * 1024 * 1024, dlBytes, err);
+    CloseHandle(hFile);
+
+    if (!dlOk || dlBytes < 65536) {
+        res.errorMsg = err.empty() ? L"更新檔下載不完整" : err;
+        return res;
+    }
+
+    // Verify ZIP PK\x03\x04 magic
+    HANDLE hRead = CreateFileW(zipPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    uint8_t magic[4]{};
+    DWORD rBytes = 0;
+    if (hRead != INVALID_HANDLE_VALUE) {
+        ReadFile(hRead, magic, 4, &rBytes, nullptr);
+        CloseHandle(hRead);
+    }
+    if (rBytes != 4 || magic[0] != 0x50 || magic[1] != 0x4B || magic[2] != 0x03 || magic[3] != 0x04) {
+        res.errorMsg = L"下載檔案不是有效的 ZIP 壓縮檔";
+        return res;
+    }
+
+    // Extract using hidden PowerShell Expand-Archive
+    std::wstring cmd = L"powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command "
+                       L"\"Expand-Archive -LiteralPath '" + EscapePsSingleQuotes(zipPath) +
+                       L"' -DestinationPath '" + EscapePsSingleQuotes(stageDir) + L"' -Force\"";
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    std::wstring mutableCmd = cmd;
+    if (!CreateProcessW(nullptr, &mutableCmd[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        res.errorMsg = L"無法啟動解壓縮程式";
+        return res;
+    }
+
+    WaitForSingleObject(pi.hProcess, 60000);
+    DWORD exitCode = 1;
+    GetExitCodeProcess(pi.hProcess, &exitCode);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+
+    std::wstring stagedExe = stageDir + L"\\SmartHandPadCpp.exe";
+    HANDLE hExe = CreateFileW(stagedExe.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    uint8_t mz[2]{};
+    DWORD mzRead = 0;
+    if (hExe != INVALID_HANDLE_VALUE) {
+        ReadFile(hExe, mz, 2, &mzRead, nullptr);
+        CloseHandle(hExe);
+    }
+
+    if (exitCode != 0 || mzRead != 2 || mz[0] != 'M' || mz[1] != 'Z') {
+        res.errorMsg = L"解壓縮失敗或找不到新版 SmartHandPadCpp.exe";
+    } else {
+        res.ok = true;
+        res.stageDir = stageDir;
+    }
+    return res;
+}
+
+bool Updater::DownloadAndStageAsync(HWND notifyHwnd, const std::wstring& zipUrl) {
+    if (g_updateInFlight.exchange(true, std::memory_order_acq_rel)) {
+        return false;
+    }
     std::thread([notifyHwnd, zipUrl]() {
-        auto* res = new UpdateDownloadResult{};
-        std::wstring root = GetTempUpdateRoot();
-        DeleteDirectoryTree(root);
-        CreateDirectoryW(root.c_str(), nullptr);
-
-        std::wstring zipPath = root + L"\\update.zip";
-        std::wstring stageDir = root + L"\\stage";
-        CreateDirectoryW(stageDir.c_str(), nullptr);
-
-        HANDLE hFile = CreateFileW(zipPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (hFile == INVALID_HANDLE_VALUE) {
-            res->errorMsg = L"無法建立更新暫存壓縮檔";
-            if (!notifyHwnd || !IsWindow(notifyHwnd) ||
-                !PostMessageW(notifyHwnd, WM_SHP_UPDATE_DOWNLOADED, 0, reinterpret_cast<LPARAM>(res))) {
-                delete res;
-            }
-            return;
-        }
-
-        uint64_t dlBytes = 0;
-        std::wstring err;
-        bool dlOk = WinHttpGet(zipUrl, nullptr, nullptr, hFile, 64ULL * 1024 * 1024, dlBytes, err);
-        CloseHandle(hFile);
-
-        if (!dlOk || dlBytes < 65536) {
-            res->errorMsg = err.empty() ? L"更新檔下載不完整" : err;
-            if (!notifyHwnd || !IsWindow(notifyHwnd) ||
-                !PostMessageW(notifyHwnd, WM_SHP_UPDATE_DOWNLOADED, 0, reinterpret_cast<LPARAM>(res))) {
-                delete res;
-            }
-            return;
-        }
-
-        // Verify ZIP PK\x03\x04 magic
-        HANDLE hRead = CreateFileW(zipPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        uint8_t magic[4]{};
-        DWORD rBytes = 0;
-        if (hRead != INVALID_HANDLE_VALUE) {
-            ReadFile(hRead, magic, 4, &rBytes, nullptr);
-            CloseHandle(hRead);
-        }
-        if (rBytes != 4 || magic[0] != 0x50 || magic[1] != 0x4B || magic[2] != 0x03 || magic[3] != 0x04) {
-            res->errorMsg = L"下載檔案不是有效的 ZIP 壓縮檔";
-            if (!notifyHwnd || !IsWindow(notifyHwnd) ||
-                !PostMessageW(notifyHwnd, WM_SHP_UPDATE_DOWNLOADED, 0, reinterpret_cast<LPARAM>(res))) {
-                delete res;
-            }
-            return;
-        }
-
-        // Extract using hidden PowerShell Expand-Archive
-        std::wstring cmd = L"powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command "
-                           L"\"Expand-Archive -LiteralPath '" + EscapePsSingleQuotes(zipPath) +
-                           L"' -DestinationPath '" + EscapePsSingleQuotes(stageDir) + L"' -Force\"";
-        STARTUPINFOW si{};
-        si.cb = sizeof(si);
-        si.dwFlags = STARTF_USESHOWWINDOW;
-        si.wShowWindow = SW_HIDE;
-        PROCESS_INFORMATION pi{};
-        std::wstring mutableCmd = cmd;
-        if (!CreateProcessW(nullptr, &mutableCmd[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-            res->errorMsg = L"無法啟動解壓縮程式";
-            if (!notifyHwnd || !IsWindow(notifyHwnd) ||
-                !PostMessageW(notifyHwnd, WM_SHP_UPDATE_DOWNLOADED, 0, reinterpret_cast<LPARAM>(res))) {
-                delete res;
-            }
-            return;
-        }
-
-        WaitForSingleObject(pi.hProcess, 60000);
-        DWORD exitCode = 1;
-        GetExitCodeProcess(pi.hProcess, &exitCode);
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-
-        std::wstring stagedExe = stageDir + L"\\SmartHandPadCpp.exe";
-        HANDLE hExe = CreateFileW(stagedExe.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        uint8_t mz[2]{};
-        DWORD mzRead = 0;
-        if (hExe != INVALID_HANDLE_VALUE) {
-            ReadFile(hExe, mz, 2, &mzRead, nullptr);
-            CloseHandle(hExe);
-        }
-
-        if (exitCode != 0 || mzRead != 2 || mz[0] != 'M' || mz[1] != 'Z') {
-            res->errorMsg = L"解壓縮失敗或找不到新版 SmartHandPadCpp.exe";
-        } else {
-            res->ok = true;
-            res->stageDir = stageDir;
-        }
-
+        auto* res = new UpdateDownloadResult(DownloadAndStageSync(zipUrl));
+        g_updateInFlight.store(false, std::memory_order_release);
         if (!notifyHwnd || !IsWindow(notifyHwnd) ||
             !PostMessageW(notifyHwnd, WM_SHP_UPDATE_DOWNLOADED, 0, reinterpret_cast<LPARAM>(res))) {
             delete res;
         }
     }).detach();
+    return true;
 }
 
 bool Updater::LaunchApplyUpdateAndPrepareExit(const std::wstring& stageDir,
-                                              const std::wstring& exeDir,
-                                              DWORD currentPid) {
+                                              const std::wstring& exePath,
+                                              DWORD currentPid,
+                                              const std::wstring& relaunchArgs) {
+    size_t slash = exePath.find_last_of(L"\\/");
+    std::wstring exeDir = (slash == std::wstring::npos) ? L"." : exePath.substr(0, slash);
+    std::wstring exeName = (slash == std::wstring::npos) ? exePath : exePath.substr(slash + 1);
+    if (exeName.empty()) exeName = L"SmartHandPadCpp.exe";
+
     std::wstring root = GetTempUpdateRoot();
     std::wstring scriptPath = root + L"\\apply_update.ps1";
 
@@ -487,18 +494,39 @@ bool Updater::LaunchApplyUpdateAndPrepareExit(const std::wstring& stageDir,
         L"$targetPid = " + std::to_wstring(currentPid) + L"\r\n"
         L"$stage = '" + EscapePsSingleQuotes(stageDir) + L"'\r\n"
         L"$dest = '" + EscapePsSingleQuotes(exeDir) + L"'\r\n"
+        L"$exeName = '" + EscapePsSingleQuotes(exeName) + L"'\r\n"
+        L"$relaunchArgs = '" + EscapePsSingleQuotes(relaunchArgs) + L"'\r\n"
         L"$deadline = (Get-Date).AddSeconds(20)\r\n"
         L"while ((Get-Date) -lt $deadline) {\r\n"
         L"    if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { break }\r\n"
         L"    Start-Sleep -Milliseconds 200\r\n"
         L"}\r\n"
         L"Start-Sleep -Milliseconds 300\r\n"
-        L"Copy-Item -LiteralPath (Join-Path $stage 'SmartHandPadCpp.exe') -Destination (Join-Path $dest 'SmartHandPadCpp.exe') -Force\r\n"
+        L"function Copy-WithRetry([string]$src, [string]$dst) {\r\n"
+        L"    for ($i = 0; $i -lt 10; $i++) {\r\n"
+        L"        try {\r\n"
+        L"            Copy-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop\r\n"
+        L"            return $true\r\n"
+        L"        } catch {\r\n"
+        L"            Start-Sleep -Milliseconds 300\r\n"
+        L"        }\r\n"
+        L"    }\r\n"
+        L"    return $false\r\n"
+        L"}\r\n"
+        L"$destExe = Join-Path $dest $exeName\r\n"
+        L"$okExe = Copy-WithRetry (Join-Path $stage 'SmartHandPadCpp.exe') $destExe\r\n"
         L"$dict = Join-Path $stage 'phrases_zh_tw.txt'\r\n"
         L"if (Test-Path -LiteralPath $dict) {\r\n"
-        L"    Copy-Item -LiteralPath $dict -Destination (Join-Path $dest 'phrases_zh_tw.txt') -Force\r\n"
+        L"    $null = Copy-WithRetry $dict (Join-Path $dest 'phrases_zh_tw.txt')\r\n"
         L"}\r\n"
-        L"Start-Process -FilePath (Join-Path $dest 'SmartHandPadCpp.exe') -WorkingDirectory $dest\r\n"
+        L"if ($okExe -and (Test-Path -LiteralPath $destExe)) {\r\n"
+        L"    if ($relaunchArgs) {\r\n"
+        L"        $p = Start-Process -FilePath $destExe -WorkingDirectory $dest -ArgumentList $relaunchArgs -Wait -PassThru\r\n"
+        L"        Set-Content -LiteralPath (Join-Path $dest 'update_applied.ok') -Value ('exit=' + $p.ExitCode) -Encoding UTF8\r\n"
+        L"    } else {\r\n"
+        L"        Start-Process -FilePath $destExe -WorkingDirectory $dest\r\n"
+        L"    }\r\n"
+        L"}\r\n"
         L"Remove-Item -LiteralPath (Split-Path -Parent $stage) -Recurse -Force -ErrorAction SilentlyContinue\r\n";
 
     std::string utf8 = "\xEF\xBB\xBF" + WideToUtf8(ps);

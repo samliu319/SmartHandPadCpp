@@ -34,16 +34,19 @@ public:
     static UpdateCheckResult CheckLatestSync(const std::wstring& currentVersion,
                                              const std::wstring& repo);
 
-    static void CheckLatestAsync(HWND notifyHwnd,
+    static UpdateDownloadResult DownloadAndStageSync(const std::wstring& zipUrl);
+
+    static bool CheckLatestAsync(HWND notifyHwnd,
                                  const std::wstring& currentVersion,
                                  const std::wstring& repo,
                                  bool manual);
 
-    static void DownloadAndStageAsync(HWND notifyHwnd, const std::wstring& zipUrl);
+    static bool DownloadAndStageAsync(HWND notifyHwnd, const std::wstring& zipUrl);
 
     static bool LaunchApplyUpdateAndPrepareExit(const std::wstring& stageDir,
-                                                const std::wstring& exeDir,
-                                                DWORD currentPid);
+                                                const std::wstring& exePath,
+                                                DWORD currentPid,
+                                                const std::wstring& relaunchArgs = L"");
 };
 
 } // namespace shp
