@@ -99,6 +99,19 @@ bool InkRecognizer::HasTraditionalChinese() const {
     return false;
 }
 
+bool InkRecognizer::HasSimplifiedChinese() const {
+    std::lock_guard<std::mutex> lk(_mtx);
+    for (const auto& n : _recognizerNames) {
+        if (n.find(L"簡體") != std::wstring::npos ||
+            n.find(L"简体") != std::wstring::npos ||
+            n.find(L"Simplified") != std::wstring::npos ||
+            n.find(L"zh-CN") != std::wstring::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool InkRecognizer::Reload() {
     HWND h = _notifyHwnd;
     Stop();

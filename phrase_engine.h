@@ -10,6 +10,9 @@ public:
     void Load(const std::wstring& dictPath, const std::wstring& userDictPath);
     std::vector<std::wstring> QueryRelated(const std::wstring& lastText, int maxCount = 8) const;
     void LearnAssociation(const std::wstring& prevText, const std::wstring& nextText);
+    size_t EntryCount() const { return _baseMap.size(); }
+
+    static std::wstring ConvertChineseScript(const std::wstring& input, bool toTraditional);
 
 private:
     std::wstring _userDictPath;

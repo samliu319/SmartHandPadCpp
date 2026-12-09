@@ -200,129 +200,158 @@ void PhraseEngine::LoadBuiltins() {
     }
 }
 
+void ParseTextIntoMap(const std::wstring& content,
+                      std::unordered_map<std::wstring, std::vector<std::wstring>>& target,
+                      bool prepend) {
+    const wchar_t* p = content.data();
+    size_t len = content.size();
+    size_t i = 0;
+
+    auto trimSlice = [&](size_t a, size_t b) -> std::wstring {
+        while (a < b && (p[a] == L' ' || p[a] == L'\t' || p[a] == L'\r' || p[a] == L'\n')) ++a;
+        while (b > a && (p[b - 1] == L' ' || p[b - 1] == L'\t' || p[b - 1] == L'\r' || p[b - 1] == L'\n')) --b;
+        return (b > a) ? std::wstring(p + a, b - a) : std::wstring();
+    };
+
+    while (i < len) {
+        size_t lineEnd = i;
+        while (lineEnd < len && p[lineEnd] != L'\n') ++lineEnd;
+        size_t nextLine = (lineEnd < len) ? (lineEnd + 1) : len;
+
+        size_t s = i;
+        size_t e = lineEnd;
+        while (s < e && (p[s] == L' ' || p[s] == L'\t' || p[s] == L'\r')) ++s;
+        while (e > s && (p[e - 1] == L' ' || p[e - 1] == L'\t' || p[e - 1] == L'\r')) --e;
+
+        if (s < e && p[s] != L'#') {
+            size_t colon = s;
+            while (colon < e && p[colon] != L':') ++colon;
+            if (colon > s && colon < e) {
+                std::wstring key = trimSlice(s, colon);
+                if (!key.empty()) {
+                    std::vector<std::wstring>& vec = target[key];
+                    size_t tokStart = colon + 1;
+                    while (tokStart <= e) {
+                        size_t comma = tokStart;
+                        while (comma < e && p[comma] != L',') ++comma;
+                        std::wstring item = trimSlice(tokStart, comma);
+                        if (!item.empty()) {
+                            if (prepend) {
+                                bool found = false;
+                                for (const auto& existing : vec) {
+                                    if (existing == item) { found = true; break; }
+                                }
+                                if (!found) vec.insert(vec.begin(), item);
+                            } else {
+                                AddUnique(vec, item, 32);
+                            }
+                        }
+                        if (comma >= e) break;
+                        tokStart = comma + 1;
+                    }
+                }
+            }
+        }
+        i = nextLine;
+    }
+}
+
 void PhraseEngine::LoadFileInto(const std::wstring& path,
                                 std::unordered_map<std::wstring, std::vector<std::wstring>>& target,
                                 bool prepend) {
     if (path.empty()) return;
-    std::ifstream ifs(WideToUtf8(path).c_str(), std::ios::binary);
-    if (!ifs.is_open()) {
-        // Fallback: open with Windows CreateFileW for Unicode paths
-        HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h == INVALID_HANDLE_VALUE) return;
-        DWORD sz = GetFileSize(h, nullptr);
-        if (sz == INVALID_FILE_SIZE || sz == 0 || sz > 4 * 1024 * 1024) {
-            CloseHandle(h);
-            return;
-        }
-        std::string bytes(sz, '\0');
-        DWORD readBytes = 0;
-        ReadFile(h, &bytes[0], sz, &readBytes, nullptr);
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD sz = GetFileSize(h, nullptr);
+    if (sz == INVALID_FILE_SIZE || sz == 0 || sz > 16 * 1024 * 1024) {
         CloseHandle(h);
-        bytes.resize(readBytes);
-
-        if (bytes.size() >= 3 && static_cast<unsigned char>(bytes[0]) == 0xEF &&
-            static_cast<unsigned char>(bytes[1]) == 0xBB && static_cast<unsigned char>(bytes[2]) == 0xBF) {
-            bytes.erase(0, 3);
-        }
-        std::wstring content = Utf8ToWide(bytes);
-        std::wstringstream ls(content);
-        std::wstring line;
-        while (std::getline(ls, line)) {
-            line = Trim(line);
-            if (line.empty() || line[0] == L'#') continue;
-            size_t colon = line.find(L':');
-            if (colon == std::wstring::npos || colon == 0) continue;
-            std::wstring key = Trim(line.substr(0, colon));
-            std::wstring rest = line.substr(colon + 1);
-            if (key.empty()) continue;
-            std::vector<std::wstring>& vec = target[key];
-            std::wstringstream ss(rest);
-            std::wstring item;
-            while (std::getline(ss, item, L',')) {
-                item = Trim(item);
-                if (item.empty()) continue;
-                if (prepend) {
-                    bool found = false;
-                    for (const auto& existing : vec) {
-                        if (existing == item) { found = true; break; }
-                    }
-                    if (!found) vec.insert(vec.begin(), item);
-                } else {
-                    AddUnique(vec, item, 32);
-                }
-            }
-        }
         return;
     }
+    std::string bytes(sz, '\0');
+    DWORD readBytes = 0;
+    BOOL ok = ReadFile(h, &bytes[0], sz, &readBytes, nullptr);
+    CloseHandle(h);
+    if (!ok || readBytes == 0) return;
+    bytes.resize(readBytes);
 
-    std::ostringstream oss;
-    oss << ifs.rdbuf();
-    std::string bytes = oss.str();
+    size_t start = 0;
     if (bytes.size() >= 3 && static_cast<unsigned char>(bytes[0]) == 0xEF &&
         static_cast<unsigned char>(bytes[1]) == 0xBB && static_cast<unsigned char>(bytes[2]) == 0xBF) {
-        bytes.erase(0, 3);
+        start = 3;
     }
-    std::wstring content = Utf8ToWide(bytes);
-    std::wstringstream ls(content);
-    std::wstring line;
-    while (std::getline(ls, line)) {
-        line = Trim(line);
-        if (line.empty() || line[0] == L'#') continue;
-        size_t colon = line.find(L':');
-        if (colon == std::wstring::npos || colon == 0) continue;
-        std::wstring key = Trim(line.substr(0, colon));
-        std::wstring rest = line.substr(colon + 1);
-        if (key.empty()) continue;
-        std::vector<std::wstring>& vec = target[key];
-        std::wstringstream ss(rest);
-        std::wstring item;
-        while (std::getline(ss, item, L',')) {
-            item = Trim(item);
-            if (item.empty()) continue;
-            if (prepend) {
-                bool found = false;
-                for (const auto& existing : vec) {
-                    if (existing == item) { found = true; break; }
-                }
-                if (!found) vec.insert(vec.begin(), item);
-            } else {
-                AddUnique(vec, item, 32);
-            }
-        }
-    }
+    int n = MultiByteToWideChar(CP_UTF8, 0, bytes.data() + start, static_cast<int>(bytes.size() - start), nullptr, 0);
+    if (n <= 0) return;
+    std::wstring content(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, bytes.data() + start, static_cast<int>(bytes.size() - start), &content[0], n);
+
+    ParseTextIntoMap(content, target, prepend);
 }
 
 void PhraseEngine::Load(const std::wstring& dictPath, const std::wstring& userDictPath) {
     _baseMap.clear();
     _userMap.clear();
+    _baseMap.reserve(45000);
     _userDictPath = userDictPath;
     LoadBuiltins();
     LoadFileInto(dictPath, _baseMap, false);
     LoadFileInto(userDictPath, _userMap, false);
 }
 
+std::wstring PhraseEngine::ConvertChineseScript(const std::wstring& input, bool toTraditional) {
+    if (input.empty()) return L"";
+    const wchar_t* locale = toTraditional ? L"zh-TW" : L"zh-CN";
+    DWORD flags = toTraditional ? LCMAP_TRADITIONAL_CHINESE : LCMAP_SIMPLIFIED_CHINESE;
+    int req = LCMapStringEx(locale, flags,
+                            input.data(), static_cast<int>(input.size()),
+                            nullptr, 0, nullptr, nullptr, 0);
+    if (req <= 0) return input;
+    std::wstring out(static_cast<size_t>(req), L'\0');
+    int written = LCMapStringEx(locale, flags,
+                                input.data(), static_cast<int>(input.size()),
+                                &out[0], req, nullptr, nullptr, 0);
+    if (written <= 0) return input;
+    out.resize(static_cast<size_t>(written));
+    return out;
+}
+
 std::vector<std::wstring> PhraseEngine::QueryRelated(const std::wstring& lastText, int maxCount) const {
     std::vector<std::wstring> res;
     if (lastText.empty() || maxCount <= 0) return res;
 
-    auto appendFrom = [&](const std::unordered_map<std::wstring, std::vector<std::wstring>>& mp, const std::wstring& key) {
+    auto appendFrom = [&](const std::unordered_map<std::wstring, std::vector<std::wstring>>& mp,
+                          const std::wstring& key, bool convertBackToSimplified) {
         auto it = mp.find(key);
         if (it == mp.end()) return;
         for (const auto& w : it->second) {
-            AddUnique(res, w, maxCount);
+            std::wstring item = convertBackToSimplified ? ConvertChineseScript(w, false) : w;
+            AddUnique(res, item, maxCount);
             if (static_cast<int>(res.size()) >= maxCount) break;
         }
     };
 
-    if (lastText.size() >= 2) {
-        std::wstring k2 = lastText.substr(lastText.size() - 2);
-        appendFrom(_userMap, k2);
-        appendFrom(_baseMap, k2);
+    for (size_t suffixLen : {size_t{3}, size_t{2}, size_t{1}}) {
+        if (lastText.size() >= suffixLen && static_cast<int>(res.size()) < maxCount) {
+            std::wstring key = lastText.substr(lastText.size() - suffixLen);
+            appendFrom(_userMap, key, false);
+            if (static_cast<int>(res.size()) < maxCount) {
+                appendFrom(_baseMap, key, false);
+            }
+        }
     }
 
-    std::wstring k1 = lastText.substr(lastText.size() - 1);
-    appendFrom(_userMap, k1);
-    appendFrom(_baseMap, k1);
+    // Simplified Chinese fallback: map to Traditional, look up Taiwan lexicon, map back to Simplified
+    if (static_cast<int>(res.size()) < maxCount) {
+        std::wstring tradText = ConvertChineseScript(lastText, true);
+        if (tradText != lastText) {
+            for (size_t suffixLen : {size_t{3}, size_t{2}, size_t{1}}) {
+                if (tradText.size() >= suffixLen && static_cast<int>(res.size()) < maxCount) {
+                    std::wstring key = tradText.substr(tradText.size() - suffixLen);
+                    appendFrom(_baseMap, key, true);
+                }
+            }
+        }
+    }
+
     return res;
 }
 

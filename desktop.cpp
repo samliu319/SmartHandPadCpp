@@ -33,9 +33,11 @@ constexpr UINT kCmdDiag           = 1004;
 constexpr UINT kCmdExit           = 1005;
 constexpr UINT kCmdInstallZhTw    = 1006;
 constexpr UINT kCmdReloadRec      = 1007;
+constexpr UINT kCmdInstallZhCn    = 1008;
 constexpr UINT kCmdIdleBase       = 1100;
 constexpr UINT kCmdRecBase        = 1200;
 constexpr UINT kCmdScaleBase      = 1300;
+constexpr UINT kCmdScriptBase     = 1400;
 
 constexpr UINT WM_SHP_CHECK_LANG     = WM_APP + 30;
 constexpr UINT WM_SHP_LANG_INSTALLED = WM_APP + 31;
@@ -67,8 +69,10 @@ std::wstring GetAppDataDir() {
 }
 
 std::wstring ShortenRecognizerName(const std::wstring& full) {
-    if (full.find(L"繁體") != std::wstring::npos) return L"繁中";
-    if (full.find(L"簡體") != std::wstring::npos) return L"簡中";
+    if (full.find(L"繁體") != std::wstring::npos || full.find(L"Traditional") != std::wstring::npos ||
+        full.find(L"zh-TW") != std::wstring::npos) return L"繁中";
+    if (full.find(L"簡體") != std::wstring::npos || full.find(L"简体") != std::wstring::npos ||
+        full.find(L"Simplified") != std::wstring::npos || full.find(L"zh-CN") != std::wstring::npos) return L"簡中";
     if (full.find(L"English") != std::wstring::npos) return L"英文";
     return full.substr(0, std::min<size_t>(full.size(), 8));
 }
@@ -305,7 +309,11 @@ private:
 
     int _recogGen = 0;
     int _lastInsertedLen = 0;
+    size_t _lastInsertedWchars = 0;
+    int _outputScript = 0; // 0=raw, 1=toTraditional, 2=toSimplified
     std::wstring _lastConfirmedText;
+    std::wstring _contextBuf;
+    std::wstring _pendingInstallLang = L"zh-TW";
     HWND _targetFgHwnd = nullptr;
     bool _langInstallRunning = false;
     bool _mouseInside = false;
@@ -313,6 +321,40 @@ private:
     ULONGLONG _lastOutsideHideTick = 0;
     ULONGLONG _shownTick = 0;
     std::vector<std::wstring> _recentCaretLogs;
+
+    std::wstring ApplyOutputScript(const std::wstring& s) const {
+        if (_outputScript == 1) return PhraseEngine::ConvertChineseScript(s, true);
+        if (_outputScript == 2) return PhraseEngine::ConvertChineseScript(s, false);
+        return s;
+    }
+
+    void AppendContext(const std::wstring& s) {
+        if (s.empty()) return;
+        _contextBuf += s;
+        if (_contextBuf.size() > 8) {
+            _contextBuf = _contextBuf.substr(_contextBuf.size() - 8);
+        }
+    }
+
+    void PopContextChars(size_t n) {
+        if (n >= _contextBuf.size()) _contextBuf.clear();
+        else _contextBuf.resize(_contextBuf.size() - n);
+    }
+
+    std::vector<std::wstring> QueryContextRelated() const {
+        if (_contextBuf.empty()) return {};
+        std::vector<std::wstring> rel = _phrases.QueryRelated(_contextBuf, 8);
+        if (_outputScript == 0) return rel;
+        std::vector<std::wstring> conv;
+        conv.reserve(rel.size());
+        for (const auto& item : rel) {
+            std::wstring c = ApplyOutputScript(item);
+            if (!c.empty() && std::find(conv.begin(), conv.end(), c) == conv.end()) {
+                conv.push_back(std::move(c));
+            }
+        }
+        return conv;
+    }
 
     void RecordCaretLog(const CaretInfo& ci) {
         std::wstring entry = (ci.canType ? L"[可輸入] " : L"[阻擋] ") + ci.debugDetail;
@@ -322,22 +364,26 @@ private:
         }
     }
 
-    void StartInstallZhTwHandwriting() {
+    void StartInstallHandwritingPack(const std::wstring& langTag) {
         if (_langInstallRunning) return;
         _langInstallRunning = true;
+        _pendingInstallLang = langTag;
+        bool isZhCn = (langTag == L"zh-CN");
+        std::wstring params = L"-NoProfile -ExecutionPolicy Bypass -Command \""
+                              L"Write-Host '正在從 Windows 官方安裝" + std::wstring(isZhCn ? L"簡體中文" : L"繁體中文") +
+                              L"語言與手寫辨識器 (需要網路連線)...'; "
+                              L"dism /Online /Add-Capability /CapabilityName:Language.Basic~~~" + langTag + L"~0.0.1.0; "
+                              L"dism /Online /Add-Capability /CapabilityName:Language.Handwriting~~~" + langTag + L"~0.0.1.0; "
+                              L"$ec = $LASTEXITCODE; "
+                              L"Write-Host ('完成，結束代碼: ' + $ec); "
+                              L"exit $ec\"";
 
         SHELLEXECUTEINFOW sei{};
         sei.cbSize = sizeof(sei);
         sei.fMask = SEE_MASK_NOCLOSEPROCESS;
         sei.lpVerb = L"runas";
         sei.lpFile = L"powershell.exe";
-        sei.lpParameters = L"-NoProfile -ExecutionPolicy Bypass -Command \""
-                           L"Write-Host '正在從 Windows 官方安裝繁體中文語言與手寫辨識器 (需要網路連線)...'; "
-                           L"dism /Online /Add-Capability /CapabilityName:Language.Basic~~~zh-TW~0.0.1.0; "
-                           L"dism /Online /Add-Capability /CapabilityName:Language.Handwriting~~~zh-TW~0.0.1.0; "
-                           L"$ec = $LASTEXITCODE; "
-                           L"Write-Host ('完成，結束代碼: ' + $ec); "
-                           L"exit $ec\"";
+        sei.lpParameters = params.c_str();
         sei.nShow = SW_SHOW;
 
         if (!ShellExecuteExW(&sei) || !sei.hProcess) {
@@ -508,7 +554,7 @@ private:
                     L"智慧手寫板 C++ - 缺少繁體中文辨識器",
                     MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND);
                 if (ans == IDYES) {
-                    StartInstallZhTwHandwriting();
+                    StartInstallHandwritingPack(L"zh-TW");
                 }
             }
             return 0;
@@ -517,9 +563,14 @@ private:
             _langInstallRunning = false;
             DWORD exitCode = static_cast<DWORD>(wp);
             _recognizer.Reload();
+            bool wantZhCn = (_pendingInstallLang == L"zh-CN");
             std::vector<std::wstring> recs = _recognizer.GetRecognizerNames();
             for (const auto& name : recs) {
-                if (name.find(L"繁體") != std::wstring::npos || name.find(L"Traditional") != std::wstring::npos) {
+                bool match = wantZhCn
+                    ? (name.find(L"簡體") != std::wstring::npos || name.find(L"简体") != std::wstring::npos ||
+                       name.find(L"Simplified") != std::wstring::npos || name.find(L"zh-CN") != std::wstring::npos)
+                    : (name.find(L"繁體") != std::wstring::npos || name.find(L"Traditional") != std::wstring::npos);
+                if (match) {
                     _recognizer.SetRecognizer(name);
                     _preferredRecognizer = name;
                     break;
@@ -528,16 +579,18 @@ private:
             _state.recognizerShort = ShortenRecognizerName(_recognizer.ActiveRecognizerName());
             SaveSettings();
             if (_visible) RenderFrame();
-            if (exitCode == 0 && _recognizer.HasTraditionalChinese()) {
-                std::wstring okMsg = L"「Microsoft 中文(繁體)手寫辨識器」已安裝完成！\r\n目前使用辨識器：" +
-                                     _recognizer.ActiveRecognizerName();
+            bool hasTarget = wantZhCn ? _recognizer.HasSimplifiedChinese() : _recognizer.HasTraditionalChinese();
+            if (exitCode == 0 && hasTarget) {
+                std::wstring okMsg = std::wstring(wantZhCn ? L"「Microsoft 中文(簡體)手寫辨識器」" : L"「Microsoft 中文(繁體)手寫辨識器」") +
+                                     L"已安裝完成！\r\n目前使用辨識器：" + _recognizer.ActiveRecognizerName();
                 MessageBoxW(nullptr, okMsg.c_str(), L"智慧手寫板 C++", MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
             } else {
                 wchar_t buf[512]{};
                 swprintf_s(buf,
                            L"自動安裝未完成 (結束代碼：%lu)。\r\n"
-                           L"請確認網路連線正常，或前往 Windows「設定 → 時間與語言 → 語言與地區 → 中文(繁體) → 手寫」手動下載安裝。",
-                           static_cast<unsigned long>(exitCode));
+                           L"請確認網路連線正常，或前往 Windows「設定 → 時間與語言 → 語言與地區 → %ls → 手寫」手動下載安裝。",
+                           static_cast<unsigned long>(exitCode),
+                           wantZhCn ? L"中文(簡體)" : L"中文(繁體)");
                 MessageBoxW(nullptr, buf, L"智慧手寫板 C++ - 安裝提示", MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
             }
             return 0;
@@ -711,6 +764,7 @@ private:
         _lastHoverKind = HitKind::None;
         _lastHoverIndex = -1;
         _overlay.SetHover(HitKind::None, -1);
+        _contextBuf.clear();
         InputInjector::SetOverlayVisible(false, nullptr);
         ConfirmSelection(false);
         ShowWindow(_hwnd, SW_HIDE);
@@ -844,7 +898,21 @@ private:
             return;
         }
 
-        _state.candidates = payload.candidates;
+        std::vector<std::wstring> converted;
+        converted.reserve(payload.candidates.size());
+        for (const auto& c : payload.candidates) {
+            std::wstring out = ApplyOutputScript(c);
+            if (!out.empty() && std::find(converted.begin(), converted.end(), out) == converted.end()) {
+                converted.push_back(std::move(out));
+            }
+        }
+        if (converted.empty()) {
+            _state.hintText = L"無法辨識此筆畫，請重寫或按清除";
+            RenderFrame();
+            return;
+        }
+
+        _state.candidates = std::move(converted);
         _state.strokes.clear();
 
         // 新注音-style immediate insert + 1~9 / ↑↓←→ selection + Related Phrases!
@@ -855,11 +923,13 @@ private:
         _targetFgHwnd = GetForegroundWindow();
         InputInjector::SendText(top);
         _lastInsertedLen = CountCodePoints(top);
+        _lastInsertedWchars = top.size();
         _lastConfirmedText = top;
+        AppendContext(top);
 
         _state.selectionActive = true;
         _state.selectedCandIndex = 0;
-        _state.relatedPhrases = _phrases.QueryRelated(top, 8);
+        _state.relatedPhrases = QueryContextRelated();
         _state.hintText = L"已送出「" + top + L"」  1~9 / ↑↓←→ 選字 · Enter 確認 · Esc 取消";
 
         InputInjector::SetOverlayVisible(true, _targetFgHwnd);
@@ -885,6 +955,7 @@ private:
 
         if (_state.selectionActive && _lastInsertedLen > 0) {
             InputInjector::SendBackspace(_lastInsertedLen);
+            PopContextChars(_lastInsertedWchars);
             InputInjector::SendText(chosen);
         } else {
             _targetFgHwnd = GetForegroundWindow();
@@ -893,13 +964,16 @@ private:
         }
 
         _lastInsertedLen = CountCodePoints(chosen);
+        _lastInsertedWchars = chosen.size();
         _lastConfirmedText = chosen;
+        AppendContext(chosen);
         _state.selectedCandIndex = idx;
-        _state.relatedPhrases = _phrases.QueryRelated(chosen, 8);
+        _state.relatedPhrases = QueryContextRelated();
 
         if (confirmAfter) {
             _state.selectionActive = false;
             _lastInsertedLen = 0;
+            _lastInsertedWchars = 0;
             _targetFgHwnd = nullptr;
             InputInjector::SetSelectionActive(false, 0, nullptr);
             _state.hintText = L"已選取「" + chosen + L"」（可點選相關字詞或繼續寫下一字）";
@@ -915,6 +989,7 @@ private:
         if (!_state.selectionActive) return;
         _state.selectionActive = false;
         _lastInsertedLen = 0;
+        _lastInsertedWchars = 0;
         _targetFgHwnd = nullptr;
         InputInjector::SetSelectionActive(false, 0, nullptr);
         if (showHint && !_lastConfirmedText.empty()) {
@@ -927,13 +1002,15 @@ private:
         if (!_state.selectionActive) return;
         if (_lastInsertedLen > 0) {
             InputInjector::SendBackspace(_lastInsertedLen);
+            PopContextChars(_lastInsertedWchars);
         }
         _state.selectionActive = false;
         _lastInsertedLen = 0;
+        _lastInsertedWchars = 0;
         _targetFgHwnd = nullptr;
         _state.selectedCandIndex = -1;
         _state.candidates.clear();
-        _state.relatedPhrases.clear();
+        _state.relatedPhrases = QueryContextRelated();
         _state.hintText = L"已取消，請重新書寫";
         InputInjector::SetSelectionActive(false, 0, nullptr);
         RenderFrame();
@@ -943,13 +1020,15 @@ private:
     void CommitRelatedPhrase(const std::wstring& phrase) {
         if (phrase.empty()) return;
         ConfirmSelection(false);
+        std::wstring outPhrase = ApplyOutputScript(phrase);
         if (!_lastConfirmedText.empty()) {
-            _phrases.LearnAssociation(_lastConfirmedText, phrase);
+            _phrases.LearnAssociation(_lastConfirmedText, outPhrase);
         }
-        InputInjector::SendText(phrase);
-        _lastConfirmedText = phrase;
-        _state.relatedPhrases = _phrases.QueryRelated(phrase, 8);
-        _state.hintText = L"已接續送出「" + phrase + L"」";
+        InputInjector::SendText(outPhrase);
+        _lastConfirmedText = outPhrase;
+        AppendContext(outPhrase);
+        _state.relatedPhrases = QueryContextRelated();
+        _state.hintText = L"已接續送出「" + outPhrase + L"」";
         RenderFrame();
         RestartIdleTimer();
     }
@@ -1022,21 +1101,25 @@ private:
             break;
         case HitKind::ActionBackspace:
             ConfirmSelection(false);
+            PopContextChars(1);
             InputInjector::SendBackspace(1);
             RestartIdleTimer();
             break;
         case HitKind::ActionSpace:
             ConfirmSelection(false);
+            _contextBuf.clear();
             InputInjector::SendVirtualKey(VK_SPACE);
             RestartIdleTimer();
             break;
         case HitKind::ActionEnter:
             ConfirmSelection(false);
+            _contextBuf.clear();
             InputInjector::SendVirtualKey(VK_RETURN);
             RestartIdleTimer();
             break;
         case HitKind::Punctuation:
             ConfirmSelection(false);
+            _contextBuf.clear();
             InputInjector::SendText(ht.text);
             _state.hintText = L"已送出「" + ht.text + L"」";
             RenderFrame();
@@ -1161,8 +1244,24 @@ private:
                     _recognizer.HasTraditionalChinese()
                         ? L"安裝繁體中文手寫辨識器 (已安裝)"
                         : L"安裝繁體中文手寫辨識器 (Windows 官方)...");
+        AppendMenuW(recMenu, MF_STRING, kCmdInstallZhCn,
+                    _recognizer.HasSimplifiedChinese()
+                        ? L"安裝簡體中文手寫辨識器 (已安裝)"
+                        : L"安裝簡體中文手寫辨識器 (Windows 官方)...");
         AppendMenuW(recMenu, MF_STRING, kCmdReloadRec, L"重新整理辨識語言清單");
         AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(recMenu), L"辨識語言");
+
+        HMENU scriptMenu = CreatePopupMenu();
+        const wchar_t* scriptLabels[] = {
+            L"原樣輸出 (依目前辨識器)",
+            L"一律轉為繁體中文 (寫簡出繁)",
+            L"一律轉為簡體中文 (寫繁出簡)"
+        };
+        for (int i = 0; i < 3; ++i) {
+            UINT flags = MF_STRING | (_outputScript == i ? MF_CHECKED : 0);
+            AppendMenuW(scriptMenu, flags, kCmdScriptBase + static_cast<UINT>(i), scriptLabels[i]);
+        }
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(scriptMenu), L"輸出繁簡轉換");
 
         HMENU scaleMenu = CreatePopupMenu();
         struct ScaleOpt { const wchar_t* label; float s; } scaleOpts[] = {
@@ -1217,7 +1316,14 @@ private:
                 MessageBoxW(nullptr, L"系統已安裝「Microsoft 中文(繁體)手寫辨識器」。",
                             L"智慧手寫板 C++", MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
             } else {
-                StartInstallZhTwHandwriting();
+                StartInstallHandwritingPack(L"zh-TW");
+            }
+        } else if (id == kCmdInstallZhCn) {
+            if (_recognizer.HasSimplifiedChinese()) {
+                MessageBoxW(nullptr, L"系統已安裝「Microsoft 中文(簡體)手寫辨識器」。",
+                            L"智慧手寫板 C++", MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
+            } else {
+                StartInstallHandwritingPack(L"zh-CN");
             }
         } else if (id == kCmdReloadRec) {
             _recognizer.Reload();
@@ -1234,6 +1340,8 @@ private:
             std::wstring msg = _tablet.GetDiagnostics() +
                 L"\r\n鍵盤攔截 Hook：" + hkBuf +
                 L"\r\n繁體中文手寫辨識器：" + (_recognizer.HasTraditionalChinese() ? L"已安裝" : L"未安裝") +
+                L"\r\n簡體中文手寫辨識器：" + (_recognizer.HasSimplifiedChinese() ? L"已安裝" : L"未安裝") +
+                L"\r\n相關字詞庫條目：" + std::to_wstring(_phrases.EntryCount()) +
                 L"\r\n目前前景游標測試：" + (ci.canType ? (L"可輸入 (" + ci.source + L")") : L"目前無前景輸入游標") +
                 L"\r\n細節：" + ci.debugDetail;
             if (!_recentCaretLogs.empty()) {
@@ -1249,6 +1357,9 @@ private:
         } else if (id >= kCmdScaleBase && id < kCmdScaleBase + 6) {
             const float scales[] = {0.85f, 1.00f, 1.25f, 1.50f, 1.75f, 2.00f};
             ApplyScale(scales[id - kCmdScaleBase], true);
+        } else if (id >= kCmdScriptBase && id < kCmdScriptBase + 3) {
+            _outputScript = static_cast<int>(id - kCmdScriptBase);
+            SaveSettings();
         } else if (id >= kCmdIdleBase && id < kCmdIdleBase + 4) {
             const int vals[] = {5000, 8000, 15000, 0};
             _idleHideMs = vals[id - kCmdIdleBase];
@@ -1300,7 +1411,10 @@ private:
             if (k == L"CaretGate") _caretGateEnabled = (v != L"0");
             else if (k == L"IdleHideMs") _idleHideMs = _wtoi(v.c_str());
             else if (k == L"Recognizer") _preferredRecognizer = v;
-            else if (k == L"UiScale") {
+            else if (k == L"OutputScript") {
+                int sc = _wtoi(v.c_str());
+                if (sc >= 0 && sc <= 2) _outputScript = sc;
+            } else if (k == L"UiScale") {
                 int pct = _wtoi(v.c_str());
                 if (pct >= 80 && pct <= 220) _uiScale = static_cast<float>(pct) / 100.0f;
             }
@@ -1313,6 +1427,7 @@ private:
         std::wstring content = L"CaretGate=" + std::wstring(_caretGateEnabled ? L"1" : L"0") + L"\r\n" +
                                L"IdleHideMs=" + std::to_wstring(_idleHideMs) + L"\r\n" +
                                L"UiScale=" + std::to_wstring(scalePct) + L"\r\n" +
+                               L"OutputScript=" + std::to_wstring(_outputScript) + L"\r\n" +
                                L"Recognizer=" + _recognizer.ActiveRecognizerName() + L"\r\n";
         int n = WideCharToMultiByte(CP_UTF8, 0, content.data(), static_cast<int>(content.size()), nullptr, 0, nullptr, nullptr);
         if (n <= 0) return;
@@ -1408,9 +1523,14 @@ int RunSelfTest(const std::wstring& logPath) {
     }
     rec.Stop();
 
-    // 4. PhraseEngine test
+    // 4. PhraseEngine & LCMapStringEx test
     PhraseEngine phrases;
+    ULONGLONG dt0 = GetTickCount64();
     phrases.Load(GetExeDir() + L"\\phrases_zh_tw.txt", L"");
+    ULONGLONG loadMs = GetTickCount64() - dt0;
+    append("PhraseEngine entries=" + std::to_string(phrases.EntryCount()) + " loadTime=" + std::to_string(loadMs) + "ms");
+    if (phrases.EntryCount() < 1000) allOk = false;
+
     std::vector<std::wstring> rel = phrases.QueryRelated(L"測", 8);
     std::string relJoined;
     for (size_t i = 0; i < rel.size(); ++i) {
@@ -1419,6 +1539,19 @@ int RunSelfTest(const std::wstring& logPath) {
     }
     append("PhraseEngine '測': " + relJoined);
     if (std::find(rel.begin(), rel.end(), std::wstring(L"試")) == rel.end()) allOk = false;
+
+    std::vector<std::wstring> relTw = phrases.QueryRelated(L"台灣", 8);
+    append("PhraseEngine '台灣' count=" + std::to_string(relTw.size()));
+    if (relTw.empty()) allOk = false;
+
+    std::vector<std::wstring> relSimp = phrases.QueryRelated(L"电", 8);
+    append("PhraseEngine Simplified '电' count=" + std::to_string(relSimp.size()));
+    if (relSimp.empty()) allOk = false;
+
+    bool convOk = (PhraseEngine::ConvertChineseScript(L"简体电脑", true) == L"簡體電腦") &&
+                  (PhraseEngine::ConvertChineseScript(L"繁體電腦", false) == L"繁体电脑");
+    append(std::string("LCMapStringEx Simp<->Trad: ") + (convOk ? "OK" : "FAIL"));
+    if (!convOk) allOk = false;
 
     // 5. CaretDetector smoke test
     CaretDetector caret;

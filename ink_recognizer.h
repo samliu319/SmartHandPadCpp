@@ -36,6 +36,7 @@ public:
     std::vector<std::wstring> GetRecognizerNames() const;
     std::wstring ActiveRecognizerName() const;
     bool HasTraditionalChinese() const;
+    bool HasSimplifiedChinese() const;
     bool SetRecognizer(const std::wstring& name);
     bool Reload();
 
